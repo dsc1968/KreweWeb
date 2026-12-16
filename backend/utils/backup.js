@@ -132,6 +132,85 @@ function isSafeColumnName(name) {
   return typeof name === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/.test(name);
 }
 
+// All local directories where backup artifacts may live. Shared by the backup
+// index, file listing, restore and delete: a backup that is LISTED must also
+// be RESTORABLE. Previously only cfg.localPath was searched on restore, which
+// produced "Backup not found" for the very backups shown in the admin UI.
+function candidateBackupDirs(cfg) {
+  const dirs = (cfg && Array.isArray(cfg.localSearchDirs) && cfg.localSearchDirs.length)
+    ? cfg.localSearchDirs
+    : [
+        cfg && cfg.localPath,
+        path.join(appDir, '_backup'),
+        path.join(appDir, '_backups'),
+        path.join(__dirname, '..', '_backups'),
+        path.join(__dirname, '_backups'),
+      ];
+  return [...new Set(dirs.filter(Boolean).map((d) => path.resolve(String(d))))];
+}
+
+// Find both artifacts for a local backup in any of the known storage dirs.
+// Callers must validate `id` first (backupIdSafe does that).
+function resolveLocalBackupArtifacts(cfg, id, { requireZip = true } = {}) {
+  if (!backupIdSafe(id)) {
+    const e = new Error('Invalid backup id');
+    e.status = 400;
+    throw e;
+  }
+  for (const dir of candidateBackupDirs(cfg)) {
+    const manifestPath = path.join(dir, id + '.json');
+    const zipPath = path.join(dir, id + '.zip');
+    // Containment check — ids are regex-validated; cheap defence in depth.
+    if (path.dirname(manifestPath) !== dir || path.dirname(zipPath) !== dir) continue;
+    // Delete only needs the manifest (an orphaned .json is still listed in the
+    // UI); listing/restoring need both artifacts.
+    if (fs.existsSync(manifestPath) && (requireZip === false || fs.existsSync(zipPath))) {
+      return { manifestPath, zipPath, dir };
+    }
+  }
+  const e = new Error('Backup not found');
+  e.status = 404;
+  throw e;
+}
+
+// pg_dump/psql emit meta commands (\restrict, \unrestrict, \connect ...) that
+// are understood by psql but not by the SQL protocol used by node-postgres.
+function stripPsqlMeta(sql) {
+  return String(sql || '')
+    .split('\n')
+    .filter((line) => !/^\s*\\/.test(line))
+    .join('\n');
+}
+
+// Make a dump's DDL safe to apply to a fresh database through node-postgres:
+//   - remove psql-only meta commands;
+//   - remove `CREATE SCHEMA public` (initdb always creates it);
+//   - remove pg_dump's `set_config('search_path', '', false)` so unqualified
+//     table names in the following restore steps still resolve.
+function normalizeSchemaSql(sql) {
+  return stripPsqlMeta(sql)
+    .split('\n')
+    .filter((line) => !/^\s*CREATE\s+SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?["']?public["']?\s*;/i.test(line))
+    .filter((line) => !/^\s*SELECT\s+pg_catalog\.set_config\(\s*'search_path'/i.test(line))
+    .join('\n');
+}
+
+// node-postgres serialises JS arrays as PostgreSQL ARRAY literals (`{"a"}`),
+// which is invalid input for json/jsonb columns (users.roles, floats.riders,
+// parade_application ...). Values for JSON columns must be sent as JSON text.
+// This was the cause of "invalid input syntax for type json" on DB restore.
+function encodeValueForColumn(value, dataType) {
+  if (value === undefined || value === null) return null;
+  const type = String(dataType || '').toLowerCase();
+  if (type === 'json' || type === 'jsonb') {
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  }
+  if (type === 'bytea' && value && value.type === 'Buffer' && Array.isArray(value.data)) {
+    return Buffer.from(value.data);
+  }
+  return value;
+}
+
 function zipDirectory(sourceDir, destPath) {
   return new Promise((resolve, reject) => {
     const output = fs.createWriteStream(destPath);
@@ -185,7 +264,7 @@ const DB_TABLES_INSERT_ORDER = [
 ];
 
 // Bookkeeping/migration state, not restorable application data.
-const BACKUP_EXCLUDED_TABLES = new Set(['knex_migrations', 'knex_migrations_lock']);
+const BACKUP_EXCLUDED_TABLES = new Set(['knex_migrations', 'knex_migrations_lock', 'backup_records']);
 
 // Returns every restorable application table in the public schema.
 async function listAppTables(pool) {
@@ -260,6 +339,276 @@ async function computeRestoreInsertOrder(client, tables) {
   // Append anything left behind by a cycle so no data is silently dropped.
   for (const t of tables) if (!seen.has(t)) order.push(t);
   return order;
+}
+
+// ── Schema & security capture / restore ───────────────────────────────────
+// A database backup is only useful on a fresh install if it also carries the
+// DDL needed to recreate the tables, plus the DB-level permissions (grants,
+// owners, roles) that make the application work securely.
+
+async function captureSchemaSql() {
+  const url = process.env.DATABASE_URL || '';
+  if (url) {
+    try {
+      const { stdout } = await execFileAsync(
+        'pg_dump',
+        [url, '--schema-only', '--no-owner', '--no-acl', '--schema=public', '--no-comments'],
+        { timeout: 120_000, maxBuffer: 32 * 1024 * 1024 },
+      );
+      if (stdout && /CREATE TABLE/i.test(stdout)) return stdout;
+    } catch (err) {
+      console.warn('[Backup] pg_dump unavailable; falling back to db-schema.sql:', err.message.slice(0, 200));
+    }
+  }
+  const snapshot = path.join(appDir, 'db-schema.sql');
+  return fs.existsSync(snapshot) ? fs.readFileSync(snapshot, 'utf8') : '';
+}
+
+async function captureSecuritySnapshot(client) {
+  const [roles, grants, ownership, policies] = await Promise.all([
+    client.query(`SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb,
+                         rolcanlogin, rolbypassrls
+                  FROM pg_roles WHERE rolname !~ '^pg_' ORDER BY rolname`),
+    client.query(`SELECT c.relname AS "table", pg_get_userbyid(a.grantee) AS grantee,
+                         string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) AS privileges
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                  CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+                  WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND a.grantee <> 0
+                  GROUP BY c.relname, a.grantee
+                  ORDER BY 1, 2`),
+    client.query(`SELECT tablename AS "table", tableowner AS owner
+                  FROM pg_tables WHERE schemaname='public' ORDER BY 1`),
+    client.query(`SELECT tablename AS "table", policyname, permissive, roles, cmd, qual, with_check
+                  FROM pg_policies WHERE schemaname='public' ORDER BY 1, 2`),
+  ]);
+  return {
+    captured_at: new Date().toISOString(),
+    roles: roles.rows,
+    grants: grants.rows,
+    ownership: ownership.rows,
+    policies: policies.rows,
+  };
+}
+
+const SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
+const SAFE_PRIVILEGES = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']);
+
+// Re-apply DB-level permissions captured in security.json. Creating missing
+// roles is only allowed for the offline recovery tool, never for the web API
+// (an admin could otherwise escalate database privileges).
+async function restoreSecuritySnapshot(client, snapshot, { allowRoles = false, logger = () => {} } = {}) {
+  const summary = { rolesCreated: 0, grantsApplied: 0, ownersApplied: 0, skipped: [], policiesNotApplied: 0 };
+  if (!snapshot || typeof snapshot !== 'object') return summary;
+
+  if (allowRoles && Array.isArray(snapshot.roles)) {
+    for (const r of snapshot.roles) {
+      const name = String(r.rolname || '');
+      if (!SAFE_IDENTIFIER.test(name)) { summary.skipped.push(`role:${name}`); continue; }
+      try {
+        const exists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [name]);
+        if (exists.rowCount) continue;
+        const attrs = [
+          r.rolsuper ? 'SUPERUSER' : 'NOSUPERUSER',
+          r.rolcreatedb ? 'CREATEDB' : 'NOCREATEDB',
+          r.rolcreaterole ? 'CREATEROLE' : 'NOCREATEROLE',
+          r.rolcanlogin ? 'LOGIN' : 'NOLOGIN',
+        ].join(' ');
+        await client.query(`CREATE ROLE "${name}" WITH ${attrs}`);
+        summary.rolesCreated++;
+      } catch (err) { summary.skipped.push(`role:${name} (${err.message.slice(0, 80)})`); }
+    }
+  }
+
+  if (Array.isArray(snapshot.grants)) {
+    for (const g of snapshot.grants) {
+      const table = String(g.table || '');
+      const grantee = String(g.grantee || '');
+      const privs = String(g.privileges || '').split(',').map((p) => p.trim().toUpperCase()).filter(Boolean);
+      if (!SAFE_IDENTIFIER.test(table) || !SAFE_IDENTIFIER.test(grantee) || !privs.length || privs.some((p) => !SAFE_PRIVILEGES.has(p))) {
+        summary.skipped.push(`grant:${table}/${grantee}`);
+        continue;
+      }
+      try {
+        await client.query(`GRANT ${privs.join(', ')} ON TABLE "public"."${table}" TO "${grantee}"`);
+        summary.grantsApplied++;
+      } catch (err) { summary.skipped.push(`grant:${table}/${grantee} (${err.message.slice(0, 80)})`); }
+    }
+  }
+
+  if (Array.isArray(snapshot.ownership)) {
+    for (const o of snapshot.ownership) {
+      const table = String(o.table || '');
+      const owner = String(o.owner || '');
+      if (!SAFE_IDENTIFIER.test(table) || !SAFE_IDENTIFIER.test(owner)) continue;
+      try {
+        await client.query(`ALTER TABLE "public"."${table}" OWNER TO "${owner}"`);
+        summary.ownersApplied++;
+      } catch { /* needs superuser / ownership; report via logger below */ }
+    }
+  }
+  // Row-level-security policies are intentionally not replayed automatically:
+  // their expressions must be reviewed. Report them so nothing is silently lost.
+  summary.policiesNotApplied = Array.isArray(snapshot.policies) ? snapshot.policies.length : 0;
+  logger(`Security: ${summary.grantsApplied} grant(s), ${summary.rolesCreated} role(s), ${summary.ownersApplied} owner(s) applied` +
+    (summary.skipped.length ? `, ${summary.skipped.length} skipped` : '') +
+    (summary.policiesNotApplied ? `, ${summary.policiesNotApplied} RLS policies require manual review` : ''));
+  return summary;
+}
+
+async function listExistingTables(client) {
+  const res = await client.query(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'`
+  );
+  return new Set(res.rows.map((r) => r.table_name));
+}
+
+// PostgreSQL refuses TRUNCATE on a table that is referenced by a FK from a
+// table outside the TRUNCATE list. Include the (transitive) closure of
+// referencing tables so a schema that grew after the backup cannot break a
+// restore. Bookkeeping tables are never truncated.
+async function expandTruncateSet(client, tables) {
+  const all = await listExistingTables(client);
+  const set = new Set(tables);
+  for (let pass = 0; pass < 20; pass++) {
+    const res = await client.query(
+      `SELECT DISTINCT tc.table_name AS child
+       FROM information_schema.table_constraints tc
+       JOIN information_schema.constraint_column_usage ccu
+         ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
+       WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public'
+         AND ccu.table_name = ANY($1::text[])`,
+      [[...set]]
+    );
+    let changed = false;
+    for (const row of res.rows) {
+      const t = row.child;
+      if (BACKUP_EXCLUDED_TABLES.has(t) || !isSafeColumnName(t) || !all.has(t)) continue;
+      if (!set.has(t)) { set.add(t); changed = true; }
+    }
+    if (!changed) break;
+  }
+  return [...set].filter((t) => all.has(t));
+}
+
+// Replace the current database contents with `dump`. Shared by the admin API
+// and the offline disaster-recovery CLI so both behave identically.
+// `client` must be a connected pg Client/Pool (not inside a transaction).
+async function restoreDatabaseData(client, dump, opts = {}) {
+  const {
+    schemaSql = '', security = null, applySchema = false,
+    applySecurity = false, allowRoles = false, logger = () => {},
+  } = opts;
+  if (!dump || typeof dump !== 'object' || Array.isArray(dump)) {
+    const e = new Error('Backup contains no database data');
+    e.status = 400;
+    throw e;
+  }
+
+  let existing = await listExistingTables(client);
+  let schemaApplied = false;
+  if (applySchema && schemaSql) {
+    if (existing.size === 0) {
+      const ddl = normalizeSchemaSql(schemaSql);
+      await client.query('BEGIN');
+      try {
+        await client.query(ddl);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        const e = new Error('Unable to restore database schema: ' + err.message);
+        e.status = 500;
+        throw e;
+      }
+      existing = await listExistingTables(client);
+      schemaApplied = true;
+      logger('Created database schema from backup');
+    } else {
+      logger('Schema already present; skipped (no destructive schema changes)');
+    }
+  }
+
+  const tables = Object.keys(dump).filter(
+    (t) => existing.has(t) && isSafeColumnName(t) && !BACKUP_EXCLUDED_TABLES.has(t)
+  );
+  if (tables.length === 0) {
+    const e = new Error('Backup contains no restorable tables (restore the schema first)');
+    e.status = 400;
+    throw e;
+  }
+
+  const insertOrder = await computeRestoreInsertOrder(client, tables);
+  const truncateSet = await expandTruncateSet(client, tables);
+  const colTypes = new Map();
+  for (const table of insertOrder) {
+    const res = await client.query(
+      `SELECT column_name, data_type FROM information_schema.columns
+       WHERE table_schema='public' AND table_name=$1`,
+      [table]
+    );
+    colTypes.set(table, new Map(res.rows.map((r) => [r.column_name, r.data_type])));
+  }
+
+  let rows = 0;
+  await client.query('BEGIN');
+  try {
+    // One multi-table TRUNCATE: PostgreSQL resolves FK order itself and does
+    // not cascade to tables outside the list.
+    await client.query(`TRUNCATE ${truncateSet.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY`);
+    for (const table of insertOrder) {
+      const typeMap = colTypes.get(table);
+      const dumpRows = dump[table];
+      if (!Array.isArray(dumpRows)) continue;
+      for (const row of dumpRows) {
+        const cols = Object.keys(row).filter((c) => isSafeColumnName(c) && typeMap.has(c));
+        if (cols.length === 0) continue;
+        const placeholders = cols.map((_, i) => `$${i + 1}`).join(', ');
+        const values = cols.map((c) => encodeValueForColumn(row[c], typeMap.get(c)));
+        await client.query(
+          `INSERT INTO "${table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${placeholders})`,
+          values
+        );
+        rows++;
+      }
+    }
+    // Re-align identity sequences after re-inserting explicit ids.
+    for (const table of truncateSet) {
+      const pkRes = await client.query(
+        `SELECT kcu.column_name
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+         WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public' AND tc.table_name = $1`,
+        [table]
+      );
+      for (const pk of pkRes.rows) {
+        const seqRes = await client.query(`SELECT pg_get_serial_sequence($1, $2) AS seq`, [table, pk.column_name]);
+        const seqName = seqRes.rows[0] && seqRes.rows[0].seq;
+        if (seqName) {
+          await client.query(
+            `SELECT setval($1, COALESCE((SELECT MAX("${pk.column_name}") FROM "${table}"), 1), true)`,
+            [seqName]
+          );
+        }
+      }
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  }
+
+  const securitySummary = (applySecurity && security)
+    ? await restoreSecuritySnapshot(client, security, { allowRoles, logger })
+    : null;
+  return {
+    tables: tables.length,
+    rows,
+    clearedTables: truncateSet,
+    schemaApplied,
+    skippedTables: Object.keys(dump).filter((t) => !existing.has(t)),
+    security: securitySummary,
+  };
 }
 
 async function listLocalBackupsFromDir(localPath) {
@@ -369,13 +718,7 @@ async function reconcileBackupRecords(cfg) {
     // is resolved relative to wherever the app is deployed (appDir), so the absolute
     // path never needs to be hardcoded. A couple of legacy/spelling variants are also
     // checked, and results are de-duplicated by backup id.
-    const candidateDirs = new Set([
-      cfg.localPath,
-      path.join(appDir, '_backup'),
-      path.join(appDir, '_backups'),
-      path.join(__dirname, '..', '_backups'),
-      path.join(__dirname, '_backups'),
-    ]);
+    const candidateDirs = candidateBackupDirs(cfg);
     manifests = [];
     for (const d of candidateDirs) {
       const ms = await listLocalBackupsFromDir(d);
@@ -480,6 +823,22 @@ async function createBackup({ type, label = '', createdBy = 'system' } = {}) {
         } catch { dump[table] = []; }
       }
       fs.writeFileSync(path.join(tmpDir, 'database.json'), JSON.stringify(dump, null, 2), 'utf8');
+
+      // Schema DDL + DB-level permissions make a fresh-install restore possible
+      // without re-running migrations or re-creating grants by hand.
+      const schemaSql = await captureSchemaSql();
+      if (schemaSql) fs.writeFileSync(path.join(tmpDir, 'schema.sql'), schemaSql, 'utf8');
+      let security = null;
+      try { security = await captureSecuritySnapshot(pool); } catch (err) { console.warn('[Backup] security snapshot skipped:', err.message); }
+      const securityJson = security ? JSON.stringify(security, null, 2) : '';
+      if (securityJson) fs.writeFileSync(path.join(tmpDir, 'security.json'), securityJson, 'utf8');
+
+      manifest.capabilities = {
+        schema: Boolean(schemaSql),
+        security: Boolean(securityJson),
+        tables: Object.keys(dump).length,
+        rows: Object.values(dump).reduce((n, r) => n + (Array.isArray(r) ? r.length : 0), 0),
+      };
       manifest.contains.push('database');
     }
 
@@ -637,11 +996,13 @@ async function deleteBackupArtifact(cfg, id) {
     await rcloneDeleteFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.zip');
     await rcloneDeleteFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.json');
   } else {
-    if (!cfg.localPath) return;
-    const localZip = path.join(cfg.localPath, id + '.zip');
-    const localJson = path.join(cfg.localPath, id + '.json');
-    if (fs.existsSync(localZip)) fs.unlinkSync(localZip);
-    if (fs.existsSync(localJson)) fs.unlinkSync(localJson);
+    try {
+      const { manifestPath, zipPath } = resolveLocalBackupArtifacts(cfg, id, { requireZip: false });
+      if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+      if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
+    } catch (err) {
+      if (err.status !== 404) throw err;
+    }
   }
 
   // Keep the persistent backup list in sync with deleted artifacts.
@@ -658,7 +1019,14 @@ async function pruneScheduledBackups(cfg, retention) {
   let all;
   if (cfg.provider === 's3') all = await listS3BackupManifests(cfg);
   else if (cfg.provider === 'rclone') all = await listRcloneBackupManifests(cfg);
-  else all = await listLocalBackupsFromDir(cfg.localPath);
+  else {
+    all = [];
+    for (const d of candidateBackupDirs(cfg)) {
+      for (const m of await listLocalBackupsFromDir(d)) {
+        if (m && m.id && !all.some((x) => x.id === m.id)) all.push(m);
+      }
+    }
+  }
   // Lists are sorted newest-first; scheduled ones only.
   const scheduled = all.filter((m) => m && m.created_by === 'scheduled');
   if (scheduled.length <= keep) return 0;
@@ -720,4 +1088,4 @@ async function listZipEntries(zipPath) {
   return directory.files.map((f) => f.path);
 }
 
-module.exports = { appDir,BACKUP_CONFIG_KEYS,BACKUP_SCHEDULE_KEYS,backupIdSafe,collectBackupAppFiles,computeNextScheduledBackup,computeRestoreInsertOrder,createBackup,DB_TABLES_INSERT_ORDER,deleteBackupRecord,execFileAsync,extractZip,fileBackupsDir,getSiteSetting,isSafeColumnName,isSafeRclonePath,listLocalBackupsFromDir,listRcloneBackupManifests,listS3BackupManifests,listZipEntries,makeS3Client,readBackupConfig,readBackupSchedule,reconcileBackupRecords,removeDir,runScheduledBackupTick,pruneScheduledBackups,deleteBackupArtifact,rcloneDeleteFile,rcloneDownloadFile,rcloneListFiles,rcloneRun,rcloneUploadFile,setSiteSetting,zipDirectory, };
+module.exports = { appDir,BACKUP_CONFIG_KEYS,BACKUP_SCHEDULE_KEYS,backupIdSafe,candidateBackupDirs,captureSchemaSql,captureSecuritySnapshot,collectBackupAppFiles,normalizeSchemaSql,computeNextScheduledBackup,computeRestoreInsertOrder,createBackup,DB_TABLES_INSERT_ORDER,deleteBackupRecord,encodeValueForColumn,execFileAsync,extractZip,fileBackupsDir,getSiteSetting,isSafeColumnName,isSafeRclonePath,listLocalBackupsFromDir,listRcloneBackupManifests,listS3BackupManifests,listZipEntries,makeS3Client,readBackupConfig,readBackupSchedule,reconcileBackupRecords,removeDir,resolveLocalBackupArtifacts,restoreDatabaseData,restoreSecuritySnapshot,runScheduledBackupTick,pruneScheduledBackups,deleteBackupArtifact,rcloneDeleteFile,rcloneDownloadFile,rcloneListFiles,rcloneRun,rcloneUploadFile,setSiteSetting,stripPsqlMeta,zipDirectory, };

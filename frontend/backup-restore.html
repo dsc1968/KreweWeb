@@ -171,8 +171,21 @@
           <div id="br-modal-file-list" class="br-file-list"></div>
           <label class="br-scope-label" style="margin-top:0.5rem;">
             <input type="checkbox" id="br-modal-restore-config" checked />
-            <span>Also restore site config (.env)</span>
+            <span>Also restore site config (.env) — contains database credentials &amp; secrets. Unchecked automatically for a partial file selection.</span>
           </label>
+        </div>
+        <div id="br-modal-db-area" style="display:none; margin:0.4rem 0 0.2rem;">
+          <label class="br-scope-label">
+            <input type="checkbox" id="br-modal-restore-schema" />
+            <span>Restore database schema (only needed on a fresh/empty database)</span>
+          </label>
+          <label class="br-scope-label">
+            <input type="checkbox" id="br-modal-restore-security" />
+            <span>Restore database permissions &amp; owners (security settings)</span>
+          </label>
+          <p style="font-size:0.8rem; color:var(--muted); margin:0.35rem 0 0;">
+            User accounts, password hashes, MFA settings and role assignments are always restored with the database data.
+          </p>
         </div>
         <div id="br-modal-warning" class="br-warning" style="display:none;">
           <strong>Warning:</strong> Restoring the database will <strong>replace all current data</strong>

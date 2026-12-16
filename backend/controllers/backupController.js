@@ -6,10 +6,12 @@ const bcrypt = require('bcryptjs');
 const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO, CONTACT_RECIPIENT } = require('../config/db');
 const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager } = require('../utils/validation');
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode } = require('../utils/email');
-const { appDir, fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
+// NOTE: utils/files.js `appDir` points at frontend/ (for the page editor).
+// Restore destinations must be the PROJECT ROOT — that is utils/backup.js `appDir`.
+const { fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
 const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
 const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile } = require('../utils/envConfig');
-const { appDir: _bAppDir, BACKUP_CONFIG_KEYS, BACKUP_SCHEDULE_KEYS, backupIdSafe, collectBackupAppFiles, computeNextScheduledBackup, computeRestoreInsertOrder, createBackup, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, fileBackupsDir: _bFb, isSafeColumnName, isSafeRclonePath, reconcileBackupRecords, listZipEntries, makeS3Client, readBackupConfig, readBackupSchedule, removeDir, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, zipDirectory } = require('../utils/backup');
+const { appDir, BACKUP_CONFIG_KEYS, BACKUP_SCHEDULE_KEYS, backupIdSafe, collectBackupAppFiles, computeNextScheduledBackup, createBackup, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, isSafeColumnName, isSafeRclonePath, listZipEntries, makeS3Client, readBackupConfig, readBackupSchedule, reconcileBackupRecords, removeDir, resolveLocalBackupArtifacts, restoreDatabaseData, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, zipDirectory } = require('../utils/backup');
 
 async function get__api_admin_backup_location(req, res) {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
@@ -170,10 +172,13 @@ function isSafeRelativePath(rel) {
   return true;
 }
 
-// Download a backup's manifest + zip to a temp file, returning their locations.
-// Shared by the file-listing and restore endpoints. The caller owns cleanup of tmpZip.
+// Download a backup's manifest + zip into a per-request temp directory.
+// Shared by the file-listing and restore endpoints. The caller owns cleanup of
+// tmpDir. Per-request directories prevent concurrent requests (e.g. a file
+// listing and a restore) from deleting each other's archive.
 async function fetchBackupArtifacts(id, cfg) {
-  const tmpZip = path.join(os.tmpdir(), `${id}_restore.zip`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krewe-art-'));
+  const tmpZip = path.join(tmpDir, id + '.zip');
   let manifest;
   if (cfg.provider === 's3') {
     if (!cfg.s3Bucket) { const e = new Error('S3 bucket is not configured'); e.status = 400; throw e; }
@@ -188,7 +193,7 @@ async function fetchBackupArtifacts(id, cfg) {
   } else if (cfg.provider === 'rclone') {
     if (!cfg.rcloneRemote) { const e = new Error('rclone remote name is not configured'); e.status = 400; throw e; }
     if (!isSafeRclonePath(cfg.rcloneRemote)) { const e = new Error('Invalid rclone remote name'); e.status = 400; throw e; }
-    const tmpManJson = path.join(os.tmpdir(), `krewe-man-${id}.json`);
+    const tmpManJson = path.join(tmpDir, id + '.json');
     try {
       await rcloneDownloadFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.json', tmpManJson);
       manifest = JSON.parse(fs.readFileSync(tmpManJson, 'utf8'));
@@ -200,14 +205,13 @@ async function fetchBackupArtifacts(id, cfg) {
     }
     await rcloneDownloadFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.zip', tmpZip);
   } else {
-    const localManifest = path.join(cfg.localPath, id + '.json');
-    const localZip = path.join(cfg.localPath, id + '.zip');
-    if (!localManifest.startsWith(cfg.localPath)) { const e = new Error('Invalid backup id'); e.status = 400; throw e; }
-    if (!fs.existsSync(localManifest)) { const e = new Error('Backup not found'); e.status = 404; throw e; }
-    manifest = JSON.parse(fs.readFileSync(localManifest, 'utf8'));
-    fs.copyFileSync(localZip, tmpZip);
+    // Search every local directory that the backup index scans, so backups
+    // shown in the admin UI are always restorable (not just cfg.localPath).
+    const { manifestPath, zipPath } = resolveLocalBackupArtifacts(cfg, id);
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    fs.copyFileSync(zipPath, tmpZip);
   }
-  return { tmpZip, manifest };
+  return { tmpZip, tmpDir, manifest };
 }
 
 async function get__api_admin_backups__id_files(req, res) {
@@ -216,7 +220,7 @@ async function get__api_admin_backups__id_files(req, res) {
   if (!backupIdSafe(id)) return res.status(400).json({ error: 'Invalid backup id' });
   try {
     const cfg = readBackupConfig();
-    const { tmpZip, manifest } = await fetchBackupArtifacts(id, cfg);
+    const { tmpZip, tmpDir: artDir, manifest } = await fetchBackupArtifacts(id, cfg);
     try {
       const entries = await listZipEntries(tmpZip);
       const prefix = 'files/app/';
@@ -225,11 +229,20 @@ async function get__api_admin_backups__id_files(req, res) {
         .map((p) => p.slice(prefix.length))
         .sort();
       const hasConfig = entries.includes('files/.env');
-      res.json({ id, contains: manifest.contains || [], files, hasConfig });
+      res.json({
+        id,
+        contains: manifest.contains || [],
+        files,
+        hasConfig,
+        hasSchema: entries.includes('schema.sql') || entries.includes('files/app/db-schema.sql') ||
+          fs.existsSync(path.join(appDir, 'db-schema.sql')),
+        hasSecurity: entries.includes('security.json'),
+        capabilities: manifest.capabilities || null,
+      });
     } catch (err) {
       res.status(500).json({ error: 'Unable to read backup contents: ' + err.message });
     } finally {
-      try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch { }
+      try { removeDir(artDir); } catch { }
     }
   } catch (err) {
     const code = err.status || 500;
@@ -247,84 +260,78 @@ async function post__api_admin_backups__id_restore(req, res) {
   }
   const selectedFiles = Array.isArray(req.body.selectedFiles) ? req.body.selectedFiles : null;
   const restoreConfig = req.body.restoreConfig === true;
+  const restoreSchema = req.body.restoreSchema === true;
+  const restoreSecurity = req.body.restoreSecurity === true;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krewe-rs-'));
-  const tmpZip = path.join(os.tmpdir(), `${id}_restore.zip`);
-
+  let artDir = null;
   try {
     const cfg = readBackupConfig();
-    let manifest;
+    const artifacts = await fetchBackupArtifacts(id, cfg);
+    artDir = artifacts.tmpDir;
+    await extractZip(artifacts.tmpZip, tmpDir);
 
-    if (cfg.provider === 's3') {
-      if (!cfg.s3Bucket) return res.status(400).json({ error: 'S3 bucket is not configured' });
-      const { GetObjectCommand } = require('@aws-sdk/client-s3');
-      const s3 = makeS3Client(cfg);
-      try {
-        const mRes = await s3.send(new GetObjectCommand({ Bucket: cfg.s3Bucket, Key: cfg.s3Prefix + id + '.json' }));
-        manifest = JSON.parse(await mRes.Body.transformToString());
-      } catch { return res.status(404).json({ error: 'Backup not found' }); }
-      const zRes = await s3.send(new GetObjectCommand({ Bucket: cfg.s3Bucket, Key: cfg.s3Prefix + id + '.zip' }));
-      fs.writeFileSync(tmpZip, Buffer.from(await zRes.Body.transformToByteArray()));
-    } else if (cfg.provider === 'rclone') {
-      if (!cfg.rcloneRemote) return res.status(400).json({ error: 'rclone remote name is not configured' });
-      if (!isSafeRclonePath(cfg.rcloneRemote)) return res.status(400).json({ error: 'Invalid rclone remote name' });
-      const tmpManJson = path.join(os.tmpdir(), `krewe-man-${id}.json`);
-      try {
-        await rcloneDownloadFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.json', tmpManJson);
-        manifest = JSON.parse(fs.readFileSync(tmpManJson, 'utf8'));
-      } catch (err) {
-        if (/not found|doesn.t exist/i.test(err.message)) return res.status(404).json({ error: 'Backup not found' });
-        throw err;
-      } finally {
-        try { fs.unlinkSync(tmpManJson); } catch { }
-      }
-      await rcloneDownloadFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.zip', tmpZip);
-    } else {
-      const localManifest = path.join(cfg.localPath, id + '.json');
-      const localZip = path.join(cfg.localPath, id + '.zip');
-      if (!localManifest.startsWith(cfg.localPath)) return res.status(400).json({ error: 'Invalid backup id' });
-      if (!fs.existsSync(localManifest)) return res.status(404).json({ error: 'Backup not found' });
-      manifest = JSON.parse(fs.readFileSync(localManifest, 'utf8'));
-      fs.copyFileSync(localZip, tmpZip);
-    }
-
-    await extractZip(tmpZip, tmpDir);
-
+    const manifest = artifacts.manifest || {};
+    const contains = Array.isArray(manifest.contains) ? manifest.contains : [];
     const wantFiles = scope === 'files' || scope === 'full';
     const wantDb = scope === 'database' || scope === 'full';
     const restored = [];
+    const details = {};
 
     if (wantFiles) {
-      if (!manifest.contains.includes('files')) return res.status(400).json({ error: 'This backup does not contain file data' });
+      if (!contains.includes('files')) return res.status(400).json({ error: 'This backup does not contain file data' });
       const srcAppDir = path.join(tmpDir, 'files', 'app');
-      const wantConfig = restoreConfig === true || selectedFiles == null;
+      // appDir is the PROJECT ROOT (utils/backup.js). The page-editor module's
+      // appDir points at frontend/; using that here wrote restored pages to
+      // frontend/frontend/... and reported success without restoring anything.
+      const wantConfig = selectedFiles == null || restoreConfig;
+      let restoredCount = 0;
+      const missing = [];
+
+      const copyOne = (rel) => {
+        if (!isSafeRelativePath(rel)) return 'invalid';
+        const src = path.resolve(srcAppDir, rel);
+        if (src !== srcAppDir && !src.startsWith(srcAppDir + path.sep)) return 'invalid';
+        const dest = path.resolve(appDir, rel);
+        if (dest === appDir || !dest.startsWith(appDir + path.sep)) return 'invalid';
+        if (!fs.existsSync(src) || !fs.statSync(src).isFile()) return 'missing';
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(src, dest);
+        return 'ok';
+      };
 
       if (Array.isArray(selectedFiles)) {
-        // Selective restore: only the explicitly chosen pages (empty array = none).
+        // Selective (individual-file) restore. Report missing selections
+        // instead of claiming success when nothing was actually copied.
         for (const rel of selectedFiles) {
-          if (!isSafeRelativePath(rel)) return res.status(400).json({ error: 'Invalid file path: ' + rel });
-          const src = path.join(srcAppDir, rel);
-          if (src !== srcAppDir && !src.startsWith(srcAppDir + path.sep)) continue;
-          if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
-          const dest = path.join(appDir, rel);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.copyFileSync(src, dest);
+          const result = copyOne(rel);
+          if (result === 'invalid') return res.status(400).json({ error: 'Invalid file path: ' + rel });
+          if (result === 'missing') missing.push(rel);
+          else restoredCount++;
         }
-        if (selectedFiles.length > 0) restored.push('files');
+        if (selectedFiles.length > 0 && restoredCount === 0) {
+          return res.status(404).json({
+            error: 'None of the selected files exist in this backup' +
+              (missing.length ? ': ' + missing.slice(0, 5).join(', ') : ''),
+            missingFiles: missing,
+          });
+        }
       } else if (fs.existsSync(srcAppDir)) {
-        // Full file restore (previous behaviour) when no selection was supplied.
+        // Complete file restore (legacy clients / offline full recovery).
         const walkRestore = (src, dest) => {
           fs.mkdirSync(dest, { recursive: true });
           for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
             const s = path.join(src, entry.name);
             const d = path.join(dest, entry.name);
             if (entry.isDirectory()) walkRestore(s, d);
-            else fs.copyFileSync(s, d);
+            else { fs.copyFileSync(s, d); restoredCount++; }
           }
         };
         walkRestore(srcAppDir, appDir);
-        restored.push('files');
       }
+      details.files = restoredCount;
+      details.missingFiles = missing;
+      if (restoredCount > 0) restored.push('files');
 
       if (wantConfig) {
         const envSrc = path.join(tmpDir, 'files', '.env');
@@ -333,79 +340,55 @@ async function post__api_admin_backups__id_restore(req, res) {
     }
 
     if (wantDb) {
-      if (!manifest.contains.includes('database')) return res.status(400).json({ error: 'This backup does not contain database data' });
-      const dump = JSON.parse(fs.readFileSync(path.join(tmpDir, 'database.json'), 'utf8'));
+      if (!contains.includes('database')) return res.status(400).json({ error: 'This backup does not contain database data' });
+      const dbFile = path.join(tmpDir, 'database.json');
+      if (!fs.existsSync(dbFile)) return res.status(400).json({ error: 'Backup archive is missing database.json' });
+      const dump = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
 
-      // Only restore tables that exist in the current schema and have safe names,
-      // keeping restores robust against schema drift.
-      const existingRes = await pool.query(
-        `SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'`
-      );
-      const existing = new Set(existingRes.rows.map((r) => r.table_name));
-      const tables = Object.keys(dump).filter((t) => existing.has(t) && isSafeColumnName(t));
-      const insertOrder = await computeRestoreInsertOrder(pool, tables);
-      if (tables.length === 0) return res.status(400).json({ error: 'Backup contains no restorable tables' });
+      const readOptional = (rel) => {
+        const f = path.join(tmpDir, rel);
+        return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '';
+      };
+      // New archives carry schema.sql + security.json at the root. Older ones
+      // still contain the checked-in db-schema.sql among the site files.
+      // Legacy archives (and DB-only backups) have no schema.sql. Fall back to
+      // the checked-in schema used by init_db.sh when the target DB is empty.
+      const repoSchema = path.join(appDir, 'db-schema.sql');
+      const schemaSql = readOptional('schema.sql') || readOptional(path.join('files', 'app', 'db-schema.sql')) ||
+        (fs.existsSync(repoSchema) ? fs.readFileSync(repoSchema, 'utf8') : '');
+      let security = null;
+      try {
+        const secText = readOptional('security.json');
+        if (secText) security = JSON.parse(secText);
+      } catch (err) { console.warn('[Restore] security.json unreadable:', err.message); }
 
       const pgClient = await pool.connect();
       try {
-        await pgClient.query('BEGIN');
-        // Single multi-table TRUNCATE: PostgreSQL orders it by foreign keys and
-        // does NOT cascade to tables outside this list, so no unrelated data is
-        // wiped. (We back up every application table, so this set is complete.)
-        await pgClient.query(`TRUNCATE ${tables.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY`);
-        for (const table of insertOrder) {
-          const rows = dump[table];
-          if (!Array.isArray(rows) || rows.length === 0) continue;
-          for (const row of rows) {
-            const cols = Object.keys(row).filter(isSafeColumnName);
-            if (cols.length === 0) continue;
-            const placeholders = cols.map((_, i) => `$${i + 1}`).join(', ');
-            await pgClient.query(
-              `INSERT INTO "${table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`,
-              cols.map((c) => row[c])
-            );
-          }
-        }
-        // After re-inserting explicit ids, realign identity sequences so the next
-        // auto-generated id won't collide with restored rows.
-        for (const table of tables) {
-          const pkRes = await pgClient.query(
-            `SELECT kcu.column_name
-             FROM information_schema.table_constraints tc
-             JOIN information_schema.key_column_usage kcu
-               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-             WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public' AND tc.table_name = $1`,
-            [table]
-          );
-          for (const pk of pkRes.rows) {
-            const seqRes = await pgClient.query(`SELECT pg_get_serial_sequence($1, $2) AS seq`, [table, pk.column_name]);
-            const seqName = seqRes.rows[0] && seqRes.rows[0].seq;
-            if (seqName) {
-              await pgClient.query(
-                `SELECT setval($1, COALESCE((SELECT MAX("${pk.column_name}") FROM "${table}"), 1), true)`,
-                [seqName]
-              );
-            }
-          }
-        }
-        await pgClient.query('COMMIT');
+        const summary = await restoreDatabaseData(pgClient, dump, {
+          schemaSql,
+          security,
+          applySchema: restoreSchema,
+          applySecurity: restoreSecurity,
+          allowRoles: false, // never let the web API create DB roles
+          logger: (msg) => console.log('[Restore] ' + msg),
+        });
+        details.database = summary;
         restored.push('database');
-      } catch (err) {
-        await pgClient.query('ROLLBACK');
-        throw err;
+        if (summary.schemaApplied) restored.push('schema');
+        if (restoreSecurity && security) restored.push('security');
       } finally {
         pgClient.release();
       }
     }
 
     if (restored.length === 0) return res.status(400).json({ error: 'Nothing was restored' });
-    res.json({ ok: true, restored });
+    res.json({ ok: true, restored, details });
   } catch (err) {
     console.error('Failed to restore backup', err);
-    res.status(500).json({ error: 'Restore failed: ' + err.message });
+    res.status(err.status || 500).json({ error: 'Restore failed: ' + err.message });
   } finally {
+    if (artDir) { try { removeDir(artDir); } catch {} }
     try { removeDir(tmpDir); } catch {}
-    try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch {}
   }
 }
 
@@ -428,12 +411,9 @@ async function delete__api_admin_backups__id(req, res) {
       await rcloneDeleteFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.zip');
       await rcloneDeleteFile(cfg.rcloneRemote, cfg.rcloneFolder, id + '.json');
     } else {
-      const localZip = path.join(cfg.localPath, id + '.zip');
-      const localJson = path.join(cfg.localPath, id + '.json');
-      if (!localJson.startsWith(cfg.localPath)) return res.status(400).json({ error: 'Invalid backup id' });
-      if (!fs.existsSync(localJson)) return res.status(404).json({ error: 'Backup not found' });
-      if (fs.existsSync(localZip)) fs.unlinkSync(localZip);
-      fs.unlinkSync(localJson);
+      const { manifestPath, zipPath } = resolveLocalBackupArtifacts(cfg, id, { requireZip: false });
+      if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+      if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
     }
     res.json({ ok: true, deleted: id });
   } catch (err) {
@@ -441,4 +421,4 @@ async function delete__api_admin_backups__id(req, res) {
     res.status(500).json({ error: 'Unable to delete backup: ' + err.message });
   }
 }
-module.exports = { delete__api_admin_backups__id,get__api_admin_backup_location,get__api_admin_backup_rclone_check,get__api_admin_backups,get__api_admin_backup_schedule,get__api_admin_backups__id_files,post__api_admin_backups,post__api_admin_backups__id_restore,put__api_admin_backup_location,put__api_admin_backup_schedule, };
+module.exports = { delete__api_admin_backups__id,isSafeRelativePath,get__api_admin_backup_location,get__api_admin_backup_rclone_check,get__api_admin_backups,get__api_admin_backup_schedule,get__api_admin_backups__id_files,post__api_admin_backups,post__api_admin_backups__id_restore,put__api_admin_backup_location,put__api_admin_backup_schedule, };

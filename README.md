@@ -134,6 +134,9 @@ npm start         # serve http://localhost:8000
 See the install guides for the full, platform-specific instructions (system
 packages, PostgreSQL, auto-start services, reverse proxy, and backups).
 
+**Disaster recovery:** see [RESTORE.md](RESTORE.md) for complete fresh-install
+restore, individual files, database schema/data, and security permissions.
+
 ## Notes
 
 - Keep `.env` private. It is in `.gitignore` and must never be committed.

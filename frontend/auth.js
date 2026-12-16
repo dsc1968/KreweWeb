@@ -2860,40 +2860,75 @@ async function initBackupRestorePage() {
   const modalRestoreConfig = document.getElementById('br-modal-restore-config');
   const fileSelectAll = document.getElementById('br-file-select-all');
   const fileSelectNone = document.getElementById('br-file-select-none');
+  const modalDbArea = document.getElementById('br-modal-db-area');
+  const modalRestoreSchema = document.getElementById('br-modal-restore-schema');
+  const modalRestoreSecurity = document.getElementById('br-modal-restore-security');
+  let backupFileMeta = { hasSchema: false, hasSecurity: false };
+  let fileListFailed = false;
+  let fileListLoading = false;
+
+  // Restoring a single page must never silently overwrite .env (DB credentials
+  // and JWT secret). As soon as the selection is a subset, uncheck that option.
+  function syncConfigCheckbox() {
+    if (!modalRestoreConfig || !modalFileList) return;
+    const boxes = Array.from(modalFileList.querySelectorAll('input.br-file-cb'));
+    if (boxes.length && !boxes.every((cb) => cb.checked)) modalRestoreConfig.checked = false;
+  }
 
   if (fileSelectAll) fileSelectAll.addEventListener('click', () => {
     modalFileList.querySelectorAll('input.br-file-cb').forEach((cb) => { cb.checked = true; });
+    if (modalRestoreConfig) modalRestoreConfig.checked = true;
   });
   if (fileSelectNone) fileSelectNone.addEventListener('click', () => {
     modalFileList.querySelectorAll('input.br-file-cb').forEach((cb) => { cb.checked = false; });
+    syncConfigCheckbox();
   });
+  if (modalFileList) modalFileList.addEventListener('change', syncConfigCheckbox);
 
   async function loadBackupFileList(backup) {
+    backupFileMeta = { hasSchema: false, hasSecurity: false };
+    fileListFailed = false;
     if (!(Array.isArray(backup.contains) && backup.contains.includes('files'))) {
+      fileListLoading = false;
+      modalConfirm.disabled = false;
       modalFilesArea.style.display = 'none';
       modalFileList.innerHTML = '';
+      updateDbAreaVisibility();
       return;
     }
     modalFileList.innerHTML = '<div style="font-size:0.82rem;color:var(--muted);">Loading pages…</div>';
+    fileListLoading = true;
+    modalConfirm.disabled = true;
     try {
       const res = await fetch(`/api/admin/backups/${encodeURIComponent(backup.id)}/files`, {
         headers: { Authorization: 'Bearer ' + token },
       });
       const data = await parseJSONResponse(res);
       if (!res.ok) throw new Error(data.error || 'Unable to list pages');
+      fileListLoading = false;
+      modalConfirm.disabled = false;
+      backupFileMeta = { hasSchema: !!data.hasSchema, hasSecurity: !!data.hasSecurity };
       const files = Array.isArray(data.files) ? data.files : [];
       if (files.length === 0) {
         modalFileList.innerHTML = '<div style="font-size:0.82rem;color:var(--muted);">No page files in this backup.</div>';
-        return;
+      } else {
+        modalFileList.innerHTML = files.map((f) => `
+          <label title="${escHtml(f)}">
+            <input type="checkbox" class="br-file-cb" value="${escHtml(f)}" checked />
+            <span>${escHtml(f)}</span>
+          </label>`).join('');
       }
-      modalFileList.innerHTML = files.map((f) => `
-        <label title="${escHtml(f)}">
-          <input type="checkbox" class="br-file-cb" value="${escHtml(f)}" checked />
-          <span>${escHtml(f)}</span>
-        </label>`).join('');
     } catch (err) {
+      // Without a valid file list the server would receive an empty selection
+      // and could only report "Nothing was restored". Fail early and visibly.
+      fileListFailed = true;
+      fileListLoading = false;
+      modalConfirm.disabled = true;
       modalFileList.innerHTML = `<div style="font-size:0.82rem;color:#b42318;">${escHtml(err.message || 'Unable to list pages')}</div>`;
+      modalFeedback.textContent = 'Cannot restore: the backup contents could not be read.';
+      modalFeedback.style.color = '#b42318';
     }
+    updateDbAreaVisibility();
   }
 
   function getSelectedFiles() {
@@ -2906,12 +2941,22 @@ async function initBackupRestorePage() {
     modalFilesArea.style.display = (val === 'files' || val === 'full') ? 'block' : 'none';
   }
 
+  function updateDbAreaVisibility() {
+    const chosen = modalScopeOptions.querySelector('input[name="br-restore-scope"]:checked');
+    const val = chosen ? chosen.value : '';
+    if (modalDbArea) modalDbArea.style.display = (val === 'database' || val === 'full') ? 'block' : 'none';
+    if (modalRestoreSchema) modalRestoreSchema.disabled = !backupFileMeta.hasSchema;
+    if (modalRestoreSecurity) modalRestoreSecurity.disabled = !backupFileMeta.hasSecurity;
+  }
+
 
   function showRestoreModal(backup) {
     modalFeedback.textContent = '';
     modalFeedback.style.color = 'var(--muted)';
     modalConfirm.disabled = false;
     if (modalRestoreConfig) modalRestoreConfig.checked = true;
+    if (modalRestoreSchema) modalRestoreSchema.checked = false;
+    if (modalRestoreSecurity) modalRestoreSecurity.checked = false;
 
     modalDesc.textContent = `Backup: ${formatDate(backup.created_at)} (${typeLabel(backup.type)})`;
 
@@ -2938,9 +2983,10 @@ async function initBackupRestorePage() {
       const val = chosen ? chosen.value : '';
       modalWarning.style.display = (val === 'database' || val === 'full') ? 'block' : 'none';
     }
-    modalScopeOptions.querySelectorAll('input').forEach((r) => r.addEventListener('change', () => { updateWarning(); updateFilesAreaVisibility(); }));
+    modalScopeOptions.querySelectorAll('input').forEach((r) => r.addEventListener('change', () => { updateWarning(); updateFilesAreaVisibility(); updateDbAreaVisibility(); }));
     updateWarning();
     updateFilesAreaVisibility();
+    updateDbAreaVisibility();
     loadBackupFileList(backup);
 
     modal.style.display = 'flex';
@@ -2948,9 +2994,20 @@ async function initBackupRestorePage() {
     modalConfirm.onclick = async () => {
       const chosen = modalScopeOptions.querySelector('input[name="br-restore-scope"]:checked');
       if (!chosen) { modalFeedback.textContent = 'Please select a restore scope.'; return; }
+      if (fileListLoading) {
+        modalFeedback.textContent = 'Still reading the backup — please wait a moment and try again.';
+        return;
+      }
+      if (fileListFailed) {
+        modalFeedback.textContent = 'Cannot restore: the backup contents could not be read. Close this dialog and try again.';
+        modalFeedback.style.color = '#b42318';
+        return;
+      }
       const scope = chosen.value;
       const selectedFiles = getSelectedFiles();
       const restoreConfig = !!(modalRestoreConfig && modalRestoreConfig.checked);
+      const restoreSchema = !!(modalRestoreSchema && modalRestoreSchema.checked && !modalRestoreSchema.disabled);
+      const restoreSecurity = !!(modalRestoreSecurity && modalRestoreSecurity.checked && !modalRestoreSecurity.disabled);
       modalConfirm.disabled = true;
       modalFeedback.textContent = 'Restoring… please wait.';
       modalFeedback.style.color = 'var(--muted)';
@@ -2959,7 +3016,7 @@ async function initBackupRestorePage() {
         const res = await fetch(`/api/admin/backups/${encodeURIComponent(backup.id)}/restore`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-          body: JSON.stringify({ scope, selectedFiles, restoreConfig }),
+          body: JSON.stringify({ scope, selectedFiles, restoreConfig, restoreSchema, restoreSecurity }),
         });
         const data = await parseJSONResponse(res);
         if (!res.ok) {
@@ -2973,6 +3030,8 @@ async function initBackupRestorePage() {
         if (parts.length === 0) msg = 'No changes were applied.';
         else if (scope === 'database') msg = `Database restored (${parts.join(', ')}).`;
         else msg = `Restore complete: ${parts.join(', ')}.`;
+        if (data.details && typeof data.details.files === 'number') msg += ` ${data.details.files} file(s) written.`;
+        if (data.details && data.details.database) msg += ` ${data.details.database.rows} row(s) across ${data.details.database.tables} table(s).`;
         modalFeedback.textContent = msg + ' Reload the page to see page changes.';
         modalFeedback.style.color = 'var(--muted)';
         modalConfirm.disabled = true;

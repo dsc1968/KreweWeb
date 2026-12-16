@@ -7,6 +7,7 @@
     "start": "bash scripts/start.sh",
     "seed": "node seed.js",
     "init-db": "bash scripts/init_db.sh",
+    "restore": "node scripts/restore.js",
     "test": "jest"
   },
   "jest": {
