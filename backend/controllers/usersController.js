@@ -11,6 +11,20 @@ const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeason
 const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile } = require('../utils/envConfig');
 const { appDir: _bAppDir, BACKUP_CONFIG_KEYS, backupIdSafe, collectBackupAppFiles, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, fileBackupsDir: _bFb, isSafeColumnName, isSafeRclonePath, listLocalBackupsFromDir, listRcloneBackupManifests, listS3BackupManifests, makeS3Client, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, readBackupConfig, removeDir, zipDirectory } = require('../utils/backup');
 
+// Single-role (legacy) endpoints accept the canonical non-composite roles.
+// Compound role sets are set through PUT /api/admin/users/:id/details instead.
+// Creating a user may also set the vendor base; the role-update and
+// re-enable endpoints deliberately exclude `disabled` (use the disable route,
+// which also stashes roles_before_disable).
+const ALLOWED_ROLE_VALUES = [
+  'member', 'guest', 'admin', 'vendor',
+  'store_admin', 'float_admin', 'finance_admin', 'picture_admin', 'website_admin',
+];
+const ALLOWED_LEGACY_ROLES = [
+  'member', 'guest', 'admin',
+  'store_admin', 'float_admin', 'finance_admin', 'picture_admin', 'website_admin',
+];
+
 async function get__api_users(req, res) {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
 
@@ -156,7 +170,7 @@ async function put__api_admin_users__userId_details(req, res) {
 
   if (!fullName) return res.status(400).json({ error: 'Full name is required' });
   if (!email || !isValidEmailAddress(email)) return res.status(400).json({ error: 'Valid email is required' });
-  if (!role) return res.status(400).json({ error: 'Role must be member, store_admin, admin, float_admin, finance_admin, guest, or disabled' });
+  if (!role) return res.status(400).json({ error: 'Role must be member, store_admin, admin, float_admin, finance_admin, picture_admin, website_admin, guest, or vendor' });
   // An admin can never strip their own admin access through this form.
   if (userId === req.user.userId && !roleSet.includes('admin')) {
     return res.status(400).json({ error: 'You cannot remove your own admin role' });
@@ -389,7 +403,7 @@ async function post__api_admin_users(req, res) {
   const email = normalizeEmailAddress(req.body.email);
   const fullName = typeof req.body.full_name === 'string' ? req.body.full_name.trim() : '';
   const password = typeof req.body.password === 'string' ? req.body.password : '';
-  const role = ['admin', 'store_admin', 'member', 'float_admin', 'finance_admin', 'guest', 'vendor'].includes(req.body.role) ? req.body.role : 'member';
+  const role = ALLOWED_ROLE_VALUES.includes(req.body.role) ? req.body.role : 'member';
   const companyName = typeof req.body.company_name === 'string' ? req.body.company_name.trim().slice(0, 200) : null;
 
   if (!email || !fullName || !password) {
@@ -440,7 +454,7 @@ async function post__api_users(req, res) {
   const email = normalizeEmailAddress(req.body.email);
   const fullName = typeof req.body.full_name === 'string' ? req.body.full_name.trim() : '';
   const password = typeof req.body.password === 'string' ? req.body.password : '';
-  const role = ['admin', 'store_admin', 'member', 'float_admin', 'finance_admin', 'guest', 'vendor'].includes(req.body.role) ? req.body.role : 'member';
+  const role = ALLOWED_ROLE_VALUES.includes(req.body.role) ? req.body.role : 'member';
   const companyName = typeof req.body.company_name === 'string' ? req.body.company_name.trim().slice(0, 200) : null;
 
   if (!email || !fullName || !password) {
@@ -495,8 +509,8 @@ async function put__api_admin_users__userId_role(req, res) {
     return res.status(400).json({ error: 'Valid user id is required' });
   }
 
-  if (!['member', 'store_admin', 'admin', 'float_admin', 'finance_admin', 'guest'].includes(role)) {
-    return res.status(400).json({ error: 'Role must be member, store_admin, admin, float_admin, or finance_admin' });
+  if (!ALLOWED_LEGACY_ROLES.includes(role)) {
+    return res.status(400).json({ error: 'Role must be member, store_admin, admin, float_admin, finance_admin, picture_admin, website_admin, guest, or vendor' });
   }
 
   if (userId === req.user.userId && role !== 'admin') {
@@ -530,8 +544,8 @@ async function put__api_users__userId_role(req, res) {
     return res.status(400).json({ error: 'Valid user id is required' });
   }
 
-  if (!['member', 'store_admin', 'admin', 'float_admin', 'finance_admin', 'guest'].includes(role)) {
-    return res.status(400).json({ error: 'Role must be member, store_admin, admin, float_admin, or finance_admin' });
+  if (!ALLOWED_LEGACY_ROLES.includes(role)) {
+    return res.status(400).json({ error: 'Role must be member, store_admin, admin, float_admin, finance_admin, picture_admin, website_admin, guest, or vendor' });
   }
 
   if (userId === req.user.userId && role !== 'admin') {
@@ -591,7 +605,7 @@ async function put__api_admin_users__userId_disable(req, res) {
   const userId = Number.parseInt(req.params.userId, 10);
   const disabled = req.body && typeof req.body.disabled === 'boolean' ? req.body.disabled : null;
   // When re-enabling, caller may pass restore_role so a store_admin comes back as store_admin
-  const restoreRole = ['member', 'store_admin', 'admin', 'float_admin', 'finance_admin', 'guest'].includes(req.body && req.body.restore_role)
+  const restoreRole = ALLOWED_LEGACY_ROLES.includes(req.body && req.body.restore_role)
     ? req.body.restore_role : 'member';
 
   if (!Number.isInteger(userId) || userId <= 0) {
@@ -624,7 +638,7 @@ async function put__api_users__userId_disable(req, res) {
 
   const userId = Number.parseInt(req.params.userId, 10);
   const disabled = req.body && typeof req.body.disabled === 'boolean' ? req.body.disabled : null;
-  const restoreRole = ['member', 'store_admin', 'admin', 'float_admin', 'finance_admin', 'guest'].includes(req.body && req.body.restore_role)
+  const restoreRole = ALLOWED_LEGACY_ROLES.includes(req.body && req.body.restore_role)
     ? req.body.restore_role : 'member';
 
   if (!Number.isInteger(userId) || userId <= 0) {
@@ -1451,9 +1465,11 @@ async function get__api_admin_users_report(req, res) {
     const format = (req.query.format || 'json').toLowerCase();
 
     // Display order for role groups — most privileged first, disabled last.
-    const ROLE_ORDER = ['admin', 'float_admin', 'finance_admin', 'store_admin', 'member', 'guest', 'pending', 'disabled'];
+    const ROLE_ORDER = ['admin', 'website_admin', 'float_admin', 'finance_admin', 'store_admin', 'picture_admin', 'member', 'guest', 'pending', 'disabled'];
     const ROLE_LABELS = {
       admin: 'Admins',
+      website_admin: 'Website Admins',
+      picture_admin: 'Picture Admins',
       float_admin: 'Float Admins',
       finance_admin: 'Finance Admins',
       store_admin: 'Store Admins',

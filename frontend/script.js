@@ -147,7 +147,13 @@ if (countdownElements.days) {
     isSyncingEditorState: false,
     domObserver: null,
     draggedTextElement: null,
-    isAdmin: false,
+    // Editor capabilities (derived from the profile's role set):
+    //  - canEditPageContent: full visual editor (admin / website_admin)
+    //  - canManagePictureCatalogs: albums + image library (also picture_admin)
+    //  - pictureOnlyEditor: catalogs only; page text/layout/source is locked
+    canEditPageContent: false,
+    canManagePictureCatalogs: false,
+    pictureOnlyEditor: false,
     albums: [],
     albumImagesById: new Map(),
     albumViewerModal: null,
@@ -1076,6 +1082,12 @@ if (countdownElements.days) {
       .catch(() => null);
 
     return state.profilePromise;
+  }
+
+  // Roles attached by /api/profile (the JWT-derived, normalized role set).
+  function profileRoleSet(profile) {
+    if (profile && Array.isArray(profile.roles) && profile.roles.length) return new Set(profile.roles);
+    return new Set(profile && profile.role ? [profile.role] : []);
   }
 
   function isInsideAdminUi(element) {
@@ -2411,7 +2423,7 @@ if (countdownElements.days) {
         });
       }
 
-      if (state.isAdmin && state.editMode) {
+      if (state.canManagePictureCatalogs && state.editMode) {
         const tools = document.createElement('div');
         tools.style.display = 'flex';
         tools.style.flexWrap = 'wrap';
@@ -2464,7 +2476,7 @@ if (countdownElements.days) {
       grid.appendChild(item);
     });
 
-    uploadButton.style.display = state.isAdmin && state.editMode ? 'inline-flex' : 'none';
+    uploadButton.style.display = state.canManagePictureCatalogs && state.editMode ? 'inline-flex' : 'none';
     uploadButton.onclick = () => {
       openAlbumPhotoPicker(albumId, {
         setAsCover: images.length === 0,
@@ -2531,7 +2543,7 @@ if (countdownElements.days) {
     const root = getAlbumsRoot();
     if (!root) return;
 
-    const isAdminEdit = state.isAdmin && state.editMode;
+    const isAdminEdit = state.canManagePictureCatalogs && state.editMode;
 
     const cards = state.albums.map((album) => {
       const cover = album.cover_image_path
@@ -2608,7 +2620,7 @@ if (countdownElements.days) {
           return;
         }
 
-        if (!state.isAdmin || !state.editMode) {
+        if (!state.canManagePictureCatalogs || !state.editMode) {
           return;
         }
 
@@ -4050,7 +4062,7 @@ if (countdownElements.days) {
     // Clean body edit-mode state
     const body = clone.querySelector('body');
     if (body) {
-      body.classList.remove('admin-edit-mode', 'admin-free-drag-mode');
+      body.classList.remove('admin-edit-mode', 'admin-free-drag-mode', 'picture-catalog-edit-mode');
       if (body.style.paddingRight) body.style.paddingRight = '';
       if (body.classList.length === 0) body.removeAttribute('class');
     }
@@ -7844,6 +7856,28 @@ if (countdownElements.days) {
   }
 
   function setEditMode(nextValue) {
+    if (state.pictureOnlyEditor) {
+      state.editMode = nextValue;
+      // Deliberately a DIFFERENT body class: every page-content editor style
+      // and handler is keyed to .admin-edit-mode, so none of them can activate.
+      // styles.css keys the album catalog toolbar to this class instead.
+      document.body.classList.toggle('picture-catalog-edit-mode', nextValue);
+      document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode');
+      renderMediaAlbums();
+      const toggleButton = document.getElementById('admin-edit-toggle');
+      if (toggleButton) {
+        toggleButton.classList.toggle('is-active', nextValue);
+        toggleButton.setAttribute('title', nextValue
+          ? 'Picture catalog edit mode is on. Albums and photos are editable; page content is locked.'
+          : 'Turn on picture catalog edit mode');
+        toggleButton.setAttribute('aria-label', nextValue ? 'Exit picture catalog edit mode' : 'Enter picture catalog edit mode');
+        toggleButton.setAttribute('aria-pressed', String(nextValue));
+      }
+      updateSaveStatus('idle', nextValue
+        ? (isAlbumEnabledPage() ? 'Picture catalogs only' : 'No picture catalog on this page — open Photos')
+        : 'Picture catalogs only');
+      return;
+    }
     state.editMode = nextValue;
     document.body.classList.toggle('admin-edit-mode', nextValue);
     document.body.classList.toggle('admin-free-drag-mode', nextValue);
@@ -7853,7 +7887,7 @@ if (countdownElements.days) {
       hideElementToolbar();
       // Defensive cleanup so edit-mode visuals (yellow outlines, selection
       // highlight, free-positioning) can never linger when not in edit mode.
-      document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode');
+      document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode', 'picture-catalog-edit-mode');
       document.querySelectorAll('.admin-current-selection, .admin-free-positioned, .admin-is-dragging').forEach((node) => {
         node.classList.remove('admin-current-selection', 'admin-free-positioned', 'admin-is-dragging');
       });
@@ -8029,9 +8063,9 @@ if (countdownElements.days) {
     button.id = 'admin-edit-toggle';
     button.type = 'button';
     button.className = 'admin-edit-nav-button';
-    button.setAttribute('aria-label', 'Enter page edit mode');
+    button.setAttribute('aria-label', state.pictureOnlyEditor ? 'Enter picture catalog edit mode' : 'Enter page edit mode');
     button.setAttribute('aria-pressed', 'false');
-    button.setAttribute('title', 'Turn on page edit mode');
+    button.setAttribute('title', state.pictureOnlyEditor ? 'Edit picture catalogs (albums and photos)' : 'Turn on page edit mode');
     button.innerHTML = `
       <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
         <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zm17.71-10.04a1.003 1.003 0 0 0 0-1.42l-2.5-2.5a1.003 1.003 0 0 0-1.42 0l-1.96 1.96 3.75 3.75 2.13-2.09z" />
@@ -8050,9 +8084,9 @@ if (countdownElements.days) {
       </svg>
     `;
 
-    controls.replaceChildren(button, codeButton);
+    controls.replaceChildren(...(state.pictureOnlyEditor ? [button] : [button, codeButton]));
     ensureSaveStatusNode();
-    updateSaveStatus('idle', 'Saved');
+    updateSaveStatus('idle', state.pictureOnlyEditor ? 'Picture catalogs only' : 'Saved');
 
     const logoutLink = document.getElementById('nav-logout-link');
     if (logoutLink) {
@@ -8064,7 +8098,7 @@ if (countdownElements.days) {
     button.addEventListener('click', () => {
       setEditMode(!state.editMode);
     });
-    codeButton.addEventListener('click', openSourceCodeEditor);
+    if (!state.pictureOnlyEditor) codeButton.addEventListener('click', openSourceCodeEditor);
 
     // Prevent a spurious amber focus ring on the admin nav buttons after a
     // page refresh. Browsers restore focus to the last-focused element (e.g. the
@@ -8079,6 +8113,11 @@ if (countdownElements.days) {
     // Run after focus-restoration has settled (post-load, next frame).
     window.addEventListener('load', () => window.requestAnimationFrame(blurStrayAdminFocus), { once: true });
     window.requestAnimationFrame(blurStrayAdminFocus);
+
+    // A Picture Admin never gets the inspector, drag/resize handlers, source
+    // editor or the capture-phase click interceptor. Their only editing surface
+    // is the album catalog UI, bound by bindAlbumUiEvents() at init.
+    if (state.pictureOnlyEditor) return;
 
     bindFreeDragHandlers();
     bindNavReorderEvents();
@@ -8174,7 +8213,7 @@ if (countdownElements.days) {
     // Guarantee a clean start: edit-mode visuals (yellow outlines, etc.) must
     // never appear outside active edit mode, even if a stale class lingered
     // from a previous session or soft navigation.
-    document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode');
+    document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode', 'picture-catalog-edit-mode');
     // Strip any stale selection overlay baked into the saved HTML so the yellow
     // selection box can never render outside active edit mode.
     removeSelectionHandleOverlay();
@@ -8185,8 +8224,8 @@ if (countdownElements.days) {
     if (!state.editModeClassGuardAttached) {
       state.editModeClassGuardAttached = true;
       const guard = new MutationObserver(() => {
-        if (!state.editMode && document.body.classList.contains('admin-edit-mode')) {
-          document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode');
+        if (!state.editMode && (document.body.classList.contains('admin-edit-mode') || document.body.classList.contains('picture-catalog-edit-mode'))) {
+          document.body.classList.remove('admin-edit-mode', 'admin-free-drag-mode', 'picture-catalog-edit-mode');
         }
       });
       guard.observe(document.body, { attributes: true, attributeFilter: ['class'] });
@@ -8224,7 +8263,10 @@ if (countdownElements.days) {
     } catch (err) {
       console.error('Profile load failed:', err);
     }
-    state.isAdmin = Boolean(profile && profile.role === 'admin');
+    const editorRoles = profileRoleSet(profile);
+    state.canEditPageContent = editorRoles.has('admin') || editorRoles.has('website_admin');
+    state.canManagePictureCatalogs = state.canEditPageContent || editorRoles.has('picture_admin');
+    state.pictureOnlyEditor = state.canManagePictureCatalogs && !state.canEditPageContent;
 
     // Calendar + media are non-critical for the editor shell; guard each so a
     // failure can't abort initEditableContent (which would leave the Edit toggle
@@ -8240,11 +8282,11 @@ if (countdownElements.days) {
       console.error('Media albums load failed:', err);
     }
 
-    if (!state.isAdmin) return;
+    if (!state.canManagePictureCatalogs) return;
 
     ensureAdminStyles();
     attachAdminNavButton();
-    registerSectionEditing();
+    if (state.canEditPageContent) registerSectionEditing();
   }
 
   if (document.readyState === 'loading') {

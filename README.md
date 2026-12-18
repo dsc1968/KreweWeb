@@ -23,9 +23,14 @@ Out of the box it provides:
   history, royal court, veterans, events, photos, contact).
 - **Member accounts** — registration with email (and optional SMS) verification,
   JWT auth, and two-factor (MFA) sign-in with an admin-configurable MFA policy.
-- **Scoped admin roles** — a full `admin` plus limited roles (`store_admin`,
-  `float_admin`, `finance_admin`) that each unlock only their part of the
-  dashboard.
+- **Scoped admin roles** — a full `admin` plus additive capability roles
+  (`store_admin`, `float_admin`, `finance_admin`, `website_admin`,
+  `picture_admin`) that each unlock only their part of the dashboard/site.
+  `website_admin` gets the full in-browser page editor but no admin console;
+  `picture_admin` gets the editor's photo album/catalog controls only (no page
+  text, layout, navigation or source editing). Capabilities can be combined,
+  so a Website Admin who is also a Store Admin sees both the editor and the
+  store console.
 - **Photo albums** — a gallery system with cover images, captions, and a
   lightbox viewer.
 - **Events** — a calendar/event listing.
@@ -44,6 +49,22 @@ Out of the box it provides:
   and 70+ others).
 - **Season reset** — automatically clears per-season member data on a
   configurable season-end date.
+
+### Editor capability roles
+
+These are additive capabilities assigned from **User Management → edit member →
+Admin capabilities** (or through the roles API). They stack with the other
+capability roles and never grant a dashboard admin console on their own.
+
+| Role | What they can do | What is blocked |
+|------|------------------|----------------|
+| `website_admin` | Everything a full `admin` can do in the on-page editor: text, images, sections, navigation positioning, calendar, photo albums/catalogs, the image library, the HTML/CSS source editor, and revert-to-original. | User management, site configuration, backups, shop, floats, finance, pending registrations. |
+| `picture_admin` | Create/edit/delete/reorder photo albums and their photos, choose from uploaded images, and upload new images. Their pencil button opens a **Picture catalogs only** mode. | All page-content editing, the source editor, and every admin module. |
+
+Authorization is enforced on each API route (not just hidden in the UI). Both
+roles count as elevated for MFA, so the configured MFA policy applies to them.
+A full `admin` keeps every ability, and combining a capability with, say,
+`store_admin` adds that module's console without widening anything else.
 
 ## What it is made of
 

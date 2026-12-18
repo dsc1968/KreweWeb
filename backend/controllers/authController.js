@@ -3,7 +3,7 @@ const path = require('path');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO, CONTACT_RECIPIENT, JOIN_REQUEST_RECIPIENTS } = require('../config/db');
-const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, isFloatAdmin, normalizeRoleSet, primaryRole } = require('../utils/validation');
+const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, isFloatAdmin, normalizeRoleSet, primaryRole, isElevatedRoleName } = require('../utils/validation');
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode, dispatchMfaCode, verifyPlivoOtp, isSmsConfigured } = require('../utils/email');
 const { randomBase32Secret, verifyTotp, buildOtpauthUri } = require('../utils/totp');
 
@@ -62,10 +62,12 @@ async function getMfaMode() {
   }
 }
 
-// Anyone with elevated privilege over a plain member: full admins plus the
-// scoped limited-admin roles (store, float, finance). All require MFA.
+// Anyone with elevated privilege over a plain member: full admins plus every
+// scoped limited-admin role (store, float, finance, picture, website). All
+// require MFA. The list lives in validation.js so new capabilities are
+// automatically covered.
 function isElevatedRole(role) {
-  return role === 'admin' || role === 'store_admin' || role === 'float_admin' || role === 'finance_admin';
+  return isElevatedRoleName(role);
 }
 
 // Whether MFA is mandated for this user under the current system policy.

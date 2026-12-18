@@ -408,8 +408,9 @@ async function ensureContentTable() {
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_method TEXT NOT NULL DEFAULT 'none' CHECK (mfa_method IN ('none', 'email', 'sms'))",
     'ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_enrolled BOOLEAN NOT NULL DEFAULT FALSE',
     // Multi-role support: a user can hold one base status (member/guest/admin/
-    // disabled) plus additive admin capabilities (store_admin/float_admin/
-    // finance_admin). The legacy single `role` column is kept in sync as the
+    // disabled/vendor) plus additive admin capabilities (store_admin,
+    // float_admin, finance_admin, picture_admin, website_admin). The legacy
+    // single `role` column is kept in sync as the
     // derived "primary" role for backward compatibility. Backfill seeds `roles`
     // from the existing single role for pre-existing accounts.
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS roles JSONB NOT NULL DEFAULT '[]'::jsonb",

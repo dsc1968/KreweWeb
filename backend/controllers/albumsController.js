@@ -3,7 +3,7 @@ const path = require('path');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO, CONTACT_RECIPIENT } = require('../config/db');
-const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager } = require('../utils/validation');
+const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, canManagePictureCatalogs } = require('../utils/validation');
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode } = require('../utils/email');
 const { appDir, fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
 const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
@@ -61,7 +61,7 @@ async function get__api_albums__albumId_images(req, res) {
 }
 
 async function post__api_admin_albums(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -95,7 +95,7 @@ async function post__api_admin_albums(req, res) {
 }
 
 async function put__api_admin_albums__albumId___d__(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const albumId = Number.parseInt(req.params.albumId, 10);
   if (!Number.isInteger(albumId) || albumId <= 0) {
@@ -140,7 +140,7 @@ async function put__api_admin_albums__albumId___d__(req, res) {
 }
 
 async function delete__api_admin_albums__albumId___d__(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const albumId = Number.parseInt(req.params.albumId, 10);
   if (!Number.isInteger(albumId) || albumId <= 0) {
@@ -165,7 +165,7 @@ async function delete__api_admin_albums__albumId___d__(req, res) {
 }
 
 async function post__api_admin_albums__albumId___d___images(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const albumId = Number.parseInt(req.params.albumId, 10);
   if (!Number.isInteger(albumId) || albumId <= 0) {
@@ -227,7 +227,7 @@ async function post__api_admin_albums__albumId___d___images(req, res) {
 }
 
 async function put__api_admin_albums__albumId___d___images__imageId___d__(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const albumId = Number.parseInt(req.params.albumId, 10);
   const imageId = Number.parseInt(req.params.imageId, 10);
@@ -289,7 +289,7 @@ async function put__api_admin_albums__albumId___d___images__imageId___d__(req, r
 }
 
 async function delete__api_admin_albums__albumId___d___images__imageId___d__(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const albumId = Number.parseInt(req.params.albumId, 10);
   const imageId = Number.parseInt(req.params.imageId, 10);
@@ -343,7 +343,7 @@ async function delete__api_admin_albums__albumId___d___images__imageId___d__(req
   }
 }
 async function handleAlbumReorder(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;

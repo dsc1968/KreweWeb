@@ -626,7 +626,8 @@ p {
   margin-bottom: 0.4rem;
 }
 
-body.admin-edit-mode .album-admin-toolbar {
+body.admin-edit-mode .album-admin-toolbar,
+body.picture-catalog-edit-mode .album-admin-toolbar {
   display: flex;
 }
 
@@ -684,7 +685,8 @@ body.admin-edit-mode .album-admin-toolbar {
   gap: 0.45rem;
 }
 
-body.admin-edit-mode .album-tools {
+body.admin-edit-mode .album-tools,
+body.picture-catalog-edit-mode .album-tools {
   display: flex;
 }
 

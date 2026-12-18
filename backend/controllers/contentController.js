@@ -3,7 +3,7 @@ const path = require('path');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO, CONTACT_RECIPIENT } = require('../config/db');
-const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager } = require('../utils/validation');
+const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, canEditPageContent } = require('../utils/validation');
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode } = require('../utils/email');
 const { appDir, fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
 const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
@@ -66,7 +66,7 @@ async function get__api_element_overrides(req, res) {
 }
 
 async function put__api_admin_content(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -104,7 +104,7 @@ async function put__api_admin_content(req, res) {
 }
 
 async function delete__api_admin_content(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -136,7 +136,7 @@ async function delete__api_admin_content(req, res) {
 }
 
 async function post__api_admin_content_new(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -179,7 +179,7 @@ async function post__api_admin_content_new(req, res) {
 }
 
 async function put__api_admin_content_move(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -268,7 +268,7 @@ async function put__api_admin_content_move(req, res) {
 }
 
 async function post__api_admin_page_sections(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -305,7 +305,7 @@ async function post__api_admin_page_sections(req, res) {
 }
 
 async function put__api_admin_element_overrides(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -410,7 +410,7 @@ async function put__api_admin_element_overrides(req, res) {
 }
 
 async function put__api_admin_page_sections__sectionId___d__(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const sectionId = Number.parseInt(req.params.sectionId, 10);
   if (!Number.isInteger(sectionId) || sectionId <= 0) {
@@ -464,7 +464,7 @@ async function put__api_admin_page_sections__sectionId___d__(req, res) {
 }
 
 async function delete__api_admin_page_sections__sectionId___d__(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const sectionId = Number.parseInt(req.params.sectionId, 10);
   if (!Number.isInteger(sectionId) || sectionId <= 0) {
@@ -492,7 +492,7 @@ async function delete__api_admin_page_sections__sectionId___d__(req, res) {
 }
 
 async function put__api_admin_page_sections_reorder(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const orderedIds = Array.isArray(req.body.orderedIds) ? req.body.orderedIds : [];
   const cleanIds = orderedIds

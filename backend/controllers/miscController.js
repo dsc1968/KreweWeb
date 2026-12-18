@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO, CONTACT_RECIPIENT, JOIN_REQUEST_RECIPIENTS, APPROVAL_EMAIL_SUBJECT, APPROVAL_EMAIL_BODY, DENIAL_EMAIL_SUBJECT, DENIAL_EMAIL_BODY } = require('../config/db');
-const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, primaryRole, normalizeRoleSet } = require('../utils/validation');
+const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, primaryRole, normalizeRoleSet, canEditPageContent, canManagePictureCatalogs } = require('../utils/validation');
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode } = require('../utils/email');
 const { appDir, fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
 const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
@@ -58,7 +58,7 @@ async function get__api_calendar_events(req, res) {
 }
 
 async function post__api_admin_upload_image(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   // return path relative to static root
   const rel = '/assets/images/' + path.basename(req.file.filename);
@@ -66,7 +66,7 @@ async function post__api_admin_upload_image(req, res) {
 }
 
 async function get__api_admin_images(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canManagePictureCatalogs(req)) return res.status(403).json({ error: 'Forbidden' });
 
   try {
     const images = listImagesInDirectory(imagesDir).sort((left, right) => left.localeCompare(right));
@@ -78,7 +78,7 @@ async function get__api_admin_images(req, res) {
 }
 
 async function put__api_admin_calendar_events(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;
@@ -115,7 +115,7 @@ async function put__api_admin_calendar_events(req, res) {
 }
 
 async function delete__api_admin_calendar_events(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
 
   const pagePath = normalizePagePath(req.body.pagePath);
   if (!validateEditablePagePath(res, pagePath)) return;

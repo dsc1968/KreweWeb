@@ -438,7 +438,7 @@ async function updateUserRole(userId, role) {
 
 async function setUserDisabled(userId, disabled, previousRole) {
   const token = getToken();
-  const restoreRole = (!disabled && ['member', 'store_admin', 'admin'].includes(previousRole))
+  const restoreRole = (!disabled && ['member', 'store_admin', 'admin', 'float_admin', 'finance_admin', 'picture_admin', 'website_admin'].includes(previousRole))
     ? previousRole : 'member';
   const endpoints = [`/api/admin/users/${userId}/disable`, `/api/users/${userId}/disable`];
 
@@ -563,9 +563,12 @@ function setAdminFeedback(message, isError) {
   feedback.style.color = isError ? '#ff9b9b' : 'var(--muted)';
 }
 
+const ADMIN_CAPABILITY_ROLES = ['store_admin', 'float_admin', 'finance_admin', 'picture_admin', 'website_admin'];
+
 function getFilteredUsers(users, filterValue) {
   if (filterValue === 'all') return users;
-  if (filterValue === 'member') return users.filter((user) => user.role === 'member' || user.role === 'store_admin');
+  // Capability holders are still members — never drop them from "Members".
+  if (filterValue === 'member') return users.filter((user) => user.role === 'member' || ADMIN_CAPABILITY_ROLES.includes(user.role));
   return users.filter((user) => user.role === filterValue);
 }
 
@@ -575,14 +578,18 @@ function updateAdminSummary(users) {
 
   const memberCount    = users.filter((user) => user.role === 'member').length;
   const storeAdminCount = users.filter((user) => user.role === 'store_admin').length;
+  const websiteAdminCount = users.filter((user) => user.role === 'website_admin').length;
+  const pictureAdminCount = users.filter((user) => user.role === 'picture_admin').length;
   const vendorCount    = users.filter((user) => user.role === 'vendor').length;
   const adminCount     = users.filter((user) => user.role === 'admin').length;
   const disabledCount  = users.filter((user) => user.role === 'disabled').length;
   const guestCount     = users.filter((user) => user.role === 'guest').length;
   const totalCount     = users.length;
   const storeAdminPart = storeAdminCount > 0 ? `, ${storeAdminCount} store admin${storeAdminCount === 1 ? '' : 's'}` : '';
+  const websiteAdminPart = websiteAdminCount > 0 ? `, ${websiteAdminCount} website admin${websiteAdminCount === 1 ? '' : 's'}` : '';
+  const pictureAdminPart = pictureAdminCount > 0 ? `, ${pictureAdminCount} picture admin${pictureAdminCount === 1 ? '' : 's'}` : '';
   const vendorPart     = vendorCount > 0 ? `, ${vendorCount} vendor${vendorCount === 1 ? '' : 's'}` : '';
-  summary.textContent = `${memberCount} member${memberCount === 1 ? '' : 's'}${storeAdminPart}${vendorPart}, ${adminCount} admin${adminCount === 1 ? '' : 's'}, ${guestCount} guest${guestCount === 1 ? '' : 's'}, ${disabledCount} disabled, ${totalCount} total`;
+  summary.textContent = `${memberCount} member${memberCount === 1 ? '' : 's'}${storeAdminPart}${websiteAdminPart}${pictureAdminPart}${vendorPart}, ${adminCount} admin${adminCount === 1 ? '' : 's'}, ${guestCount} guest${guestCount === 1 ? '' : 's'}, ${disabledCount} disabled, ${totalCount} total`;
 }
 
 async function openUserEditModal(user, currentUserId, onUpdate) {
@@ -605,6 +612,8 @@ async function openUserEditModal(user, currentUserId, onUpdate) {
   const uemHasStore = uemRoleSet.has('store_admin');
   const uemHasFloat = uemRoleSet.has('float_admin');
   const uemHasFinance = uemRoleSet.has('finance_admin');
+  const uemHasPicture = uemRoleSet.has('picture_admin');
+  const uemHasWebsite = uemRoleSet.has('website_admin');
 
   // Lock state for the current admin (mirrors the dashboard/profile lock UX).
   // `profile` is not in scope here, so read it from the current user's profile.
@@ -674,8 +683,10 @@ async function openUserEditModal(user, currentUserId, onUpdate) {
               <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.88rem;color:#f5f7ff;font-weight:500;"><input type="checkbox" id="uem-cap-store" ${uemHasStore?'checked':''} ${user.id === currentUserId ? 'disabled' : ''} style="width:1rem;height:1rem;accent-color:#ffd262;" /> Store Admin</label>
               <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.88rem;color:#f5f7ff;font-weight:500;"><input type="checkbox" id="uem-cap-float" ${uemHasFloat?'checked':''} ${user.id === currentUserId ? 'disabled' : ''} style="width:1rem;height:1rem;accent-color:#ffd262;" /> Float Admin</label>
               <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.88rem;color:#f5f7ff;font-weight:500;"><input type="checkbox" id="uem-cap-finance" ${uemHasFinance?'checked':''} ${user.id === currentUserId ? 'disabled' : ''} style="width:1rem;height:1rem;accent-color:#ffd262;" /> Finance Admin</label>
+              <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.88rem;color:#f5f7ff;font-weight:500;"><input type="checkbox" id="uem-cap-website" ${uemHasWebsite?'checked':''} ${user.id === currentUserId ? 'disabled' : ''} style="width:1rem;height:1rem;accent-color:#ffd262;" /> Website Admin <span style="font-size:0.75rem;color:#8ea0c4;">(full page editor)</span></label>
+              <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.88rem;color:#f5f7ff;font-weight:500;"><input type="checkbox" id="uem-cap-picture" ${uemHasPicture?'checked':''} ${user.id === currentUserId ? 'disabled' : ''} style="width:1rem;height:1rem;accent-color:#ffd262;" /> Picture Admin <span style="font-size:0.75rem;color:#8ea0c4;">(photo catalogs only)</span></label>
             </div>
-            <p style="font-size:0.72rem;color:#8ea0c4;margin:0.35rem 0 0;">Capabilities apply to Members. Admin already includes all; Guests and Disabled accounts have none.</p>
+            <p style="font-size:0.72rem;color:#8ea0c4;margin:0.35rem 0 0;">Capabilities apply to Members. Admin already includes all; Guests and Disabled accounts have none. Website/Picture Admin unlock the public page editor only, never the admin consoles.</p>
           </div>
           <div class="form-group"><label style="font-size:0.8rem;color:#b8c4e0;display:block;margin-bottom:0.3rem;">Phone</label>
             <input id="uem-phone" type="tel" value="${escHtml(full.phone||'')}" placeholder="555-867-5309" style="width:100%;padding:0.65rem 0.9rem;border-radius:10px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.04);color:#f5f7ff;font:inherit;box-sizing:border-box;" /></div>
@@ -828,7 +839,7 @@ async function openUserEditModal(user, currentUserId, onUpdate) {
   // Capability checkboxes only apply to Members. When the base status is Admin
   // (implies all), Guest or Disabled, the individual capabilities are locked.
   const uemRoleSel = backdrop.querySelector('#uem-role');
-  const uemCapBoxes = ['uem-cap-store', 'uem-cap-float', 'uem-cap-finance'].map((id) => backdrop.querySelector('#' + id));
+  const uemCapBoxes = ['uem-cap-store', 'uem-cap-float', 'uem-cap-finance', 'uem-cap-website', 'uem-cap-picture'].map((id) => backdrop.querySelector('#' + id));
   function syncCapabilityState() {
     const isSelf = user.id === currentUserId;
     const base = full.role === 'disabled' ? 'disabled' : (uemRoleSel ? uemRoleSel.value : uemBaseStatus);
@@ -1107,6 +1118,8 @@ async function openUserEditModal(user, currentUserId, onUpdate) {
       if (backdrop.querySelector('#uem-cap-store').checked) rolesPayload.push('store_admin');
       if (backdrop.querySelector('#uem-cap-float').checked) rolesPayload.push('float_admin');
       if (backdrop.querySelector('#uem-cap-finance').checked) rolesPayload.push('finance_admin');
+      if (backdrop.querySelector('#uem-cap-website').checked) rolesPayload.push('website_admin');
+      if (backdrop.querySelector('#uem-cap-picture').checked) rolesPayload.push('picture_admin');
     }
     const payload = {
       full_name: backdrop.querySelector('#uem-name').value.trim(),
@@ -1281,10 +1294,11 @@ function renderAdminUsers(users, currentUserId) {
         return;
       }
 
-      const roleInput = window.prompt('Role for new user (member / store_admin / admin).', 'member');
+      const roleInput = window.prompt('Role for new user (member / admin / store_admin / website_admin / picture_admin).', 'member');
       if (roleInput === null) return;
       const roleNorm = roleInput.trim().toLowerCase();
-      const role = roleNorm === 'admin' ? 'admin' : roleNorm === 'store_admin' ? 'store_admin' : 'member';
+      const assignableRoles = ['member', 'admin', 'guest', 'vendor', 'store_admin', 'float_admin', 'finance_admin', 'website_admin', 'picture_admin'];
+      const role = assignableRoles.includes(roleNorm) ? roleNorm : 'member';
 
       const passwordInput = window.prompt('Enter temporary password (minimum 8 characters).');
       if (passwordInput === null) return;
@@ -1348,7 +1362,7 @@ function renderAdminUsers(users, currentUserId) {
     visibleUsers
       .slice()
       .sort((left, right) => {
-        const roleRank = { admin: 0, member: 1, disabled: 2, guest: 3 };
+        const roleRank = { admin: 0, website_admin: 0, picture_admin: 0, member: 1, disabled: 2, guest: 3 };
         if (left.role !== right.role) return (roleRank[left.role] ?? 99) - (roleRank[right.role] ?? 99);
         return new Date(right.joined_at) - new Date(left.joined_at);
       })
@@ -2073,8 +2087,8 @@ async function initDashboard() {
     .slice(0, 2)
     .join('');
 
-  const badgeClass = profile.role === 'admin' ? 'db-badge--admin' : profile.role === 'store_admin' ? 'db-badge--store-admin' : profile.role === 'float_admin' ? 'db-badge--float-admin' : profile.role === 'finance_admin' ? 'db-badge--finance-admin' : profile.role === 'vendor' ? 'db-badge--vendor' : 'db-badge--member';
-  const badgeLabel = profile.role === 'admin' ? 'Admin' : profile.role === 'store_admin' ? 'Store Admin' : profile.role === 'float_admin' ? 'Float Admin' : profile.role === 'finance_admin' ? 'Finance Admin' : profile.role === 'vendor' ? 'Vendor' : profile.role === 'guest' ? 'Guest' : 'Member';
+  const badgeClass = ['admin', 'website_admin', 'picture_admin'].includes(profile.role) ? 'db-badge--admin' : profile.role === 'store_admin' ? 'db-badge--store-admin' : profile.role === 'float_admin' ? 'db-badge--float-admin' : profile.role === 'finance_admin' ? 'db-badge--finance-admin' : profile.role === 'vendor' ? 'db-badge--vendor' : 'db-badge--member';
+  const badgeLabel = profile.role === 'admin' ? 'Admin' : profile.role === 'website_admin' ? 'Website Admin' : profile.role === 'picture_admin' ? 'Picture Admin' : profile.role === 'store_admin' ? 'Store Admin' : profile.role === 'float_admin' ? 'Float Admin' : profile.role === 'finance_admin' ? 'Finance Admin' : profile.role === 'vendor' ? 'Vendor' : profile.role === 'guest' ? 'Guest' : 'Member';
   // A member who also submitted a parade/vendor application holds both roles, so
   // show a Vendor badge alongside their primary badge. Check the roles array
   // directly (not profileHasRole, which treats admin as holding every role) and
@@ -2116,6 +2130,9 @@ async function initDashboard() {
   // role only gets the specific console links it is allowed to use. A user may
   // hold several capabilities at once, so the visible links are the union of
   // every role they hold (a full admin sees them all).
+  // website_admin / picture_admin intentionally have NO entries here: they
+  // unlock the public page editor only, never these admin consoles. They can
+  // still be combined with store/float/finance roles for module access.
   const adminToolLinksByRole = {
     admin: ['open-user-management', 'open-site-config', 'open-backup-restore', 'open-shop-admin', 'open-float-admin', 'open-finance-admin', 'open-pending-registrations'],
     store_admin: ['open-shop-admin'],

@@ -10,6 +10,12 @@ const {
   isShopManager,
   isFloatAdmin,
   isFinanceAdmin,
+  isWebsiteAdmin,
+  isPictureAdmin,
+  canEditPageContent,
+  canManagePictureCatalogs,
+  isElevatedRoleName,
+  ELEVATED_ROLES,
 } = require('../utils/validation');
 
 describe('normalizeRoleSet', () => {
@@ -117,5 +123,71 @@ describe('reqHasRole', () => {
   test('a plain member does not satisfy capabilities', () => {
     const req = { user: { roles: ['member'] } };
     expect(reqHasRole(req, 'store_admin')).toBe(false);
+  });
+});
+
+describe('new editor role sets', () => {
+  test('website_admin and picture_admin are recognized capabilities', () => {
+    expect(normalizeRoleSet(['website_admin'])).toEqual(['member', 'website_admin']);
+    expect(normalizeRoleSet(['picture_admin'])).toEqual(['member', 'picture_admin']);
+    expect(normalizeRoleSet(['member', 'website_admin', 'picture_admin', 'store_admin']))
+      .toEqual(['member', 'store_admin', 'picture_admin', 'website_admin']);
+    expect(normalizeRoleSet(['guest', 'website_admin'])).toEqual(['guest']);
+    expect(normalizeRoleSet(['admin', 'picture_admin'])).toEqual(['admin']);
+  });
+
+  test('primary role follows privilege order when capabilities combine', () => {
+    expect(primaryRole(['member', 'website_admin', 'store_admin'])).toBe('website_admin');
+    expect(primaryRole(['member', 'picture_admin', 'store_admin'])).toBe('picture_admin');
+    expect(primaryRole(['admin', 'website_admin'])).toBe('admin');
+  });
+});
+
+describe('editor role predicates', () => {
+  const req = (roles) => ({ user: { roles } });
+
+  test('isWebsiteAdmin / isPictureAdmin (admin satisfies both)', () => {
+    expect(isWebsiteAdmin(req(['member', 'website_admin']))).toBe(true);
+    expect(isPictureAdmin(req(['member', 'picture_admin']))).toBe(true);
+    expect(isWebsiteAdmin(req(['member', 'picture_admin']))).toBe(false);
+    expect(isPictureAdmin(req(['member', 'website_admin']))).toBe(false);
+    expect(isWebsiteAdmin(req(['admin']))).toBe(true);
+    expect(isPictureAdmin(req(['admin']))).toBe(true);
+    expect(isWebsiteAdmin(req(['member']))).toBe(false);
+    expect(isWebsiteAdmin({})).toBe(false);
+  });
+
+  test('only admin and website_admin may edit page content', () => {
+    expect(canEditPageContent(req(['admin']))).toBe(true);
+    expect(canEditPageContent(req(['member', 'website_admin']))).toBe(true);
+    expect(canEditPageContent(req(['member', 'picture_admin']))).toBe(false);
+    expect(canEditPageContent(req(['member', 'store_admin']))).toBe(false);
+    expect(canEditPageContent(req(['member']))).toBe(false);
+    expect(canEditPageContent({})).toBe(false);
+  });
+
+  test('picture_admin can manage catalogs but nothing broader', () => {
+    expect(canManagePictureCatalogs(req(['admin']))).toBe(true);
+    expect(canManagePictureCatalogs(req(['member', 'website_admin']))).toBe(true);
+    expect(canManagePictureCatalogs(req(['member', 'picture_admin']))).toBe(true);
+    expect(canManagePictureCatalogs(req(['member', 'store_admin']))).toBe(false);
+    expect(canManagePictureCatalogs(req(['member']))).toBe(false);
+    expect(canManagePictureCatalogs({})).toBe(false);
+  });
+
+  test('legacy single-role fallback still works', () => {
+    expect(canEditPageContent({ user: { role: 'website_admin' } })).toBe(true);
+    expect(canManagePictureCatalogs({ user: { role: 'picture_admin' } })).toBe(true);
+  });
+});
+
+describe('MFA elevation', () => {
+  test('editor capabilities require MFA in elevated-only modes', () => {
+    expect(ELEVATED_ROLES).toEqual(expect.arrayContaining(['website_admin', 'picture_admin']));
+    expect(isElevatedRoleName('website_admin')).toBe(true);
+    expect(isElevatedRoleName('picture_admin')).toBe(true);
+    expect(isElevatedRoleName('admin')).toBe(true);
+    expect(isElevatedRoleName('member')).toBe(false);
+    expect(isElevatedRoleName('guest')).toBe(false);
   });
 });

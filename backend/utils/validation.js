@@ -88,11 +88,21 @@ function normalizeOpacityValue(value) {
 // A user holds one base status plus, for members, any additive admin
 // capabilities. `admin` implies every capability. The legacy single `role`
 // column is kept as the derived "primary" role for backward compatibility.
+//
+// - website_admin: full access to the visual page editor (same as `admin`), but
+//   NO access to the other admin modules (users, config, backups, shop, ...).
+// - picture_admin: may enter the editor, but ONLY to manage picture catalogs
+//   (photo albums, album images, the shared image library). Never page text,
+//   sections, styling, navigation, calendar events or source files.
 const BASE_ROLES = ['member', 'guest', 'admin', 'disabled', 'vendor'];
-const CAPABILITY_ROLES = ['store_admin', 'float_admin', 'finance_admin'];
+const CAPABILITY_ROLES = ['store_admin', 'float_admin', 'finance_admin', 'picture_admin', 'website_admin'];
 const ALL_ROLES = [...BASE_ROLES, ...CAPABILITY_ROLES];
 // Highest-privilege-first ordering used to pick a single primary role.
-const ROLE_PRIORITY = ['disabled', 'admin', 'store_admin', 'float_admin', 'finance_admin', 'member', 'guest', 'vendor'];
+const ROLE_PRIORITY = ['disabled', 'admin', 'website_admin', 'picture_admin', 'store_admin', 'float_admin', 'finance_admin', 'member', 'guest', 'vendor'];
+// Roles that unlock editor subsystems. `admin` is handled separately because
+// reqHasRole() already makes it satisfy every capability.
+const PICTURE_CATALOG_ROLES = ['picture_admin', 'website_admin'];
+const ELEVATED_ROLES = ['admin', ...CAPABILITY_ROLES];
 
 // Normalize an arbitrary roles input (an array, or a legacy single-role string)
 // into the canonical set: exactly one base status plus, for members, any
@@ -164,6 +174,32 @@ function isFinanceAdmin(req) {
   return reqHasRole(req, 'finance_admin');
 }
 
+function isWebsiteAdmin(req) {
+  return reqHasRole(req, 'website_admin');
+}
+
+function isPictureAdmin(req) {
+  return reqHasRole(req, 'picture_admin');
+}
+
+// Full visual page editor: full admins and Website Admins.
+// A Picture Admin is deliberately excluded.
+function canEditPageContent(req) {
+  return isAdmin(req) || isWebsiteAdmin(req);
+}
+
+// Photo albums, album images and the shared image library. Website Admins get
+// this implicitly (they can change anything in the editor); Picture Admins get
+// ONLY this slice of the editor.
+function canManagePictureCatalogs(req) {
+  return canEditPageContent(req) || isPictureAdmin(req);
+}
+
+// Single source of truth for "requires MFA" role checks (see authController).
+function isElevatedRoleName(role) {
+  return ELEVATED_ROLES.includes(role);
+}
+
 module.exports = {
   ADMIN_EDIT_EXCLUDED_PAGES,
   HEX_COLOR_PATTERN,
@@ -182,10 +218,17 @@ module.exports = {
   isShopManager,
   isFloatAdmin,
   isFinanceAdmin,
+  isWebsiteAdmin,
+  isPictureAdmin,
+  canEditPageContent,
+  canManagePictureCatalogs,
+  isElevatedRoleName,
   BASE_ROLES,
   CAPABILITY_ROLES,
   ALL_ROLES,
   ROLE_PRIORITY,
+  PICTURE_CATALOG_ROLES,
+  ELEVATED_ROLES,
   normalizeRoleSet,
   primaryRole,
   rolesOf,
