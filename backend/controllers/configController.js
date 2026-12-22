@@ -7,11 +7,15 @@ const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORD
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode } = require('../utils/email');
 const { appDir, fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
 const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
-const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile } = require('../utils/envConfig');
+const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile, isSensitiveConfigKey } = require('../utils/envConfig');
 const { appDir: _bAppDir, BACKUP_CONFIG_KEYS, backupIdSafe, collectBackupAppFiles, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, fileBackupsDir: _bFb, isSafeColumnName, isSafeRclonePath, listLocalBackupsFromDir, listRcloneBackupManifests, listS3BackupManifests, makeS3Client, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, readBackupConfig, removeDir, zipDirectory } = require('../utils/backup');
 
 async function get__api_admin_file_source(req, res) {
   if (!canEditPageContent(req)) return res.status(403).json({ error: 'Forbidden' });
+  // Reading is as dangerous as writing for privileged pages: it exposes
+  // inline JS, hidden markup and admin-only configuration to Website Admins.
+  // Apply the same page-level exclusion list used by the editor writes.
+  if (!validateEditablePagePath(res, normalizePagePath(req.query.path))) return;
   const filePath = resolveEditableFilePath(req.query.path);
   if (!filePath) return res.status(400).json({ error: 'Valid .html or .css path under app/ is required' });
   try {
@@ -29,6 +33,11 @@ async function put__api_admin_file_source(req, res) {
   const requestedPath = req.body.path;
   const content = req.body.content;
   if (typeof content !== 'string') return res.status(400).json({ error: 'content is required' });
+  // Path traversal / protected-page overwrite. resolveEditableFilePath()
+  // only keeps writes inside frontend/, and validateEditablePagePath() keeps
+  // Website Admins away from login/config/user-management pages which contain
+  // inline privileged JavaScript.
+  if (!validateEditablePagePath(res, normalizePagePath(requestedPath))) return;
   const filePath = resolveEditableFilePath(requestedPath);
   if (!filePath) return res.status(400).json({ error: 'Valid .html or .css path under app/ is required' });
   try {
@@ -54,10 +63,19 @@ async function get__api_admin_config(req, res) {
     const content = fs.existsSync(envFilePath) ? fs.readFileSync(envFilePath, 'utf8') : '';
     const all = parseEnvFile(content);
     const config = {};
+    const configuredSecrets = {};
     for (const key of ENV_CONFIG_ALLOWLIST) {
-      config[key] = all[key] ?? '';
+      if (isSensitiveConfigKey(key)) {
+        // Return only whether a value exists. SMTP / payment / SMS secrets are
+        // write-only from the browser; the admin replaces one by typing a new
+        // value, or leaves the field blank to keep the existing one.
+        configuredSecrets[key] = Boolean(all[key]);
+        config[key] = '';
+      } else {
+        config[key] = all[key] ?? '';
+      }
     }
-    res.json({ config, allowlist: ENV_CONFIG_ALLOWLIST });
+    res.json({ config, allowlist: ENV_CONFIG_ALLOWLIST, configuredSecrets });
   } catch (err) {
     console.error('Failed to read config', err);
     res.status(500).json({ error: 'Unable to read config' });
@@ -75,7 +93,12 @@ async function put__api_admin_config(req, res) {
   for (const key of ENV_CONFIG_ALLOWLIST) {
     if (Object.prototype.hasOwnProperty.call(updates, key)) {
       if (typeof updates[key] !== 'string') return res.status(400).json({ error: `Value for ${key} must be a string` });
-      safe[key] = updates[key].trim();
+      const value = updates[key].trim();
+      // An empty secret field means "keep the stored value". Without this the
+      // write-only field would erase credentials whenever an admin saves any
+      // unrelated setting.
+      if (isSensitiveConfigKey(key) && value === '') continue;
+      safe[key] = value;
     }
   }
   try {

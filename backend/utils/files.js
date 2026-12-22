@@ -25,7 +25,26 @@ const storage = multer.diskStorage({
     cb(null, name);
   }
 });
-const upload = multer({ storage });
+// Only real raster images may be uploaded. SVG is deliberately excluded: it is
+// active XML that can carry script, and express.static serves it as text/html
+// in some configurations. Both the extension AND the declared MIME type must
+// match, and the size is capped so a single request cannot fill the disk.
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
+const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 8, parts: 10 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_IMAGE_EXTENSIONS.has(ext) || !ALLOWED_IMAGE_MIME.has(file.mimetype)) {
+      const err = new Error('Only JPG, PNG, GIF or WebP images up to 5MB are allowed');
+      err.statusCode = 400;
+      err.expose = true; // safe, user-facing validation message
+      return cb(err);
+    }
+    cb(null, true);
+  },
+});
 
 function listImagesInDirectory(baseDir, currentDir = baseDir, files = []) {
   const entries = fs.readdirSync(currentDir, { withFileTypes: true });

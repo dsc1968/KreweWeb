@@ -149,7 +149,14 @@ async function post__api_join_request(req, res) {
   const { full_name, email, phone, birthdate, occupation, sponsor_name, address, city, state, zip,
           company_name, company_address, company_city, company_state, company_zip,
           secondary_contact_name, secondary_contact_email, secondary_contact_phone,
-          is_vendor } = req.body;
+          is_vendor } = req.body || {};
+
+  // Coerce each client-supplied field once. A JSON body such as
+  // {"phone": 5555555555} used to throw "phone.trim is not a function" inside
+  // an unauthenticated handler; on Node >= 15 that unhandled rejection could
+  // terminate the whole process.
+  const text = (value) => (value == null || value === '' ? null
+    : (typeof value === 'string' ? value : String(value)));
 
   // Validate required fields
   if (!full_name || !email) {
@@ -162,8 +169,9 @@ async function post__api_join_request(req, res) {
 
   // Normalize email
   const normEmail = normalizeEmailAddress(email);
-  // Normalize phone: treat empty string as null
-  const normPhone = phone && phone.trim() !== '' ? phone.trim() : null;
+  // Normalize phone: treat numeric/non-string values and empty strings as null.
+  const rawPhone = text(phone);
+  const normPhone = rawPhone ? rawPhone.trim() || null : null;
 
   const client = await pool.connect();
   try {
@@ -186,7 +194,7 @@ async function post__api_join_request(req, res) {
                   city = COALESCE(NULLIF($3, ''), city), state = COALESCE(NULLIF($4, ''), state),
                   zip = COALESCE(NULLIF($5, ''), zip)
             WHERE user_id = $6`,
-          [phone || '', address || '', city || '', state || '', zip || '', u.id]
+          [rawPhone || '', text(address) || '', text(city) || '', text(state) || '', text(zip) || '', u.id]
         );
         await client.query('COMMIT');
         try {
@@ -240,7 +248,7 @@ async function post__api_join_request(req, res) {
       `INSERT INTO users (email, full_name, role, roles, password_hash)
        VALUES ($1, $2, 'disabled', to_jsonb(ARRAY[$3]::text[]), '')
        RETURNING id, email, full_name`,
-      [normEmail, full_name, requestedRole]
+      [normEmail, text(full_name), requestedRole]
     );
     const user = userResult.rows[0];
 
@@ -254,9 +262,9 @@ async function post__api_join_request(req, res) {
          company_name, company_address, company_city, company_state, company_zip,
          secondary_contact_name, secondary_contact_email, secondary_contact_phone
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-      [user.id, normPhone, address || null, city || null, state || null, zip || null, birthdate || null, occupation || null, sponsor_name || null,
-       company_name || null, company_address || null, company_city || null, company_state || null, company_zip || null,
-       secondary_contact_name || null, secondary_contact_email || null, secondary_contact_phone || null]
+      [user.id, normPhone, text(address), text(city), text(state), text(zip), text(birthdate), text(occupation), text(sponsor_name),
+       text(company_name), text(company_address), text(company_city), text(company_state), text(company_zip),
+       text(secondary_contact_name), text(secondary_contact_email), text(secondary_contact_phone)]
     );
 
     await client.query('COMMIT');
@@ -378,9 +386,10 @@ async function post__api_approve_user(req, res) {
       return res.status(404).json({ error: 'User not found' });
     }
     const user = userResult.rows[0];
-    // Generate temporary password
-    const tempPassword = crypto.randomBytes(4).toString('hex'); // 8 hex chars
-    const hash = bcrypt.hashSync(tempPassword, 10);
+    // Generate a strong temporary password. The old 4-byte (32-bit) hex value
+    // was brute-forceable, and it was emailed in cleartext with no rotation.
+    const tempPassword = crypto.randomBytes(24).toString('base64url');
+    const hash = bcrypt.hashSync(tempPassword, 12);
 
     // Restore the role the registrant requested (e.g. member or vendor) instead
     // of always forcing 'member'. The role was stored at join-request time.
@@ -394,6 +403,18 @@ async function post__api_approve_user(req, res) {
     // Optionally, we could also clear any pending registration flags, but not needed.
 
     await client.query('COMMIT');
+
+    // Force the user to rotate the emailed temporary password, and revoke any
+    // session issued before the account was approved. Additive columns — on a
+    // database that has not run the migration yet, approval still succeeds.
+    try {
+      await pool.query(
+        'UPDATE users SET must_change_password = TRUE, token_version = COALESCE(token_version, 0) + 1 WHERE id = $1',
+        [userId]
+      );
+    } catch (flagErr) {
+      if (!flagErr || flagErr.code !== '42703') console.error('Failed to flag temporary password for rotation', flagErr);
+    }
 
     // Notify user of approval and temporary password (configurable template)
     try {

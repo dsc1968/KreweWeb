@@ -1,10 +1,11 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO, CONTACT_RECIPIENT, JOIN_REQUEST_RECIPIENTS } = require('../config/db');
 const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager, isFloatAdmin, normalizeRoleSet, primaryRole, isElevatedRoleName } = require('../utils/validation');
-const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode, dispatchMfaCode, verifyPlivoOtp, isSmsConfigured } = require('../utils/email');
+const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode, dispatchMfaCode, verifyPlivoOtp, isSmsConfigured, timingSafeEqualText } = require('../utils/email');
 const { randomBase32Secret, verifyTotp, buildOtpauthUri } = require('../utils/totp');
 
 // Optional QR-code rendering for authenticator-app provisioning. When the
@@ -52,6 +53,37 @@ function getAvailableMfaMethods() {
 }
 const MFA_CODE_TTL_MINUTES = REGISTRATION_CODE_TTL_MINUTES; // reuse verification TTL
 const MFA_MAX_ATTEMPTS = 5;
+const REGISTRATION_MAX_ATTEMPTS = 5;
+
+// Typed, signed JWTs. Limiting the accepted algorithm blocks alg-confusion, and
+// issuer/audience make tokens minted for one purpose useless for another.
+// The MFA token is deliberately NOT usable as an access token (see below).
+const TOKEN_ISSUER = 'krewe-api';
+const TOKEN_AUDIENCE = 'krewe-web';
+const ACCESS_TOKEN_OPTS = { expiresIn: '7d', algorithm: 'HS256', issuer: TOKEN_ISSUER, audience: TOKEN_AUDIENCE };
+const MFA_TOKEN_OPTS = { expiresIn: '10m', algorithm: 'HS256', issuer: TOKEN_ISSUER, audience: TOKEN_AUDIENCE };
+const MFA_VERIFY_OPTS = { algorithms: ['HS256'], issuer: TOKEN_ISSUER, audience: TOKEN_AUDIENCE };
+
+// The frontend authenticates with the token returned in the JSON body (see
+// getToken() in frontend/auth.js), so the cookie is a secondary path. Making it
+// HttpOnly + Strict does not change any client behaviour but removes a
+// script-readable copy of the credential. `secure` is only set when the
+// request actually arrived over HTTPS, so plain-HTTP local installs keep
+// working.
+function setSessionCookie(req, res, token) {
+  const forwarded = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = req.secure === true || forwarded === 'https';
+  res.cookie('krewe_token', token, {
+    path: '/', httpOnly: true, secure, sameSite: 'strict',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+}
+
+function clearSessionCookie(req, res) {
+  const forwarded = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = req.secure === true || forwarded === 'https';
+  res.clearCookie('krewe_token', { path: '/', httpOnly: true, secure, sameSite: 'strict' });
+}
 
 async function getMfaMode() {
   try {
@@ -72,9 +104,12 @@ function isElevatedRole(role) {
 
 // Whether MFA is mandated for this user under the current system policy.
 function mfaPolicyRequires(role, mode, email) {
-  // The bootstrap admin (admin@krewe.local) is exempt from MFA so the initial
-  // login works before email/SMS delivery is configured.
-  if (email && email.toLowerCase() === 'admin@krewe.local') return false;
+  // The legacy bootstrap admin (admin@krewe.local) used to be exempt from MFA
+  // so a fresh install could sign in before email/SMS was configured. That
+  // well-known account is no longer created by default; keep the bypass only
+  // as an explicit opt-in for installations that still rely on it.
+  if (email && email.toLowerCase() === 'admin@krewe.local' &&
+      process.env.BOOTSTRAP_ADMIN_MFA_EXEMPT === 'true') return false;
   if (mode === 'off') return false;
   // Only 'registration_and_login' forces MFA for every role at login. The other
   // enforced modes ('admins_only' and 'registration') require MFA at login
@@ -92,12 +127,21 @@ function registrationRequiresMfa(mode) {
 
 
 function issueMfaToken(userId) {
-  return jwt.sign({ userId, mfaChallenge: true }, JWT_SECRET, { expiresIn: '10m' });
+  // mfaChallenge is retained for older clients that inspect the claim, while
+  // token_use is what the backend now enforces. authenticateToken() rejects
+  // both, so this limited credential can never be used as a session token.
+  return jwt.sign(
+    { userId, token_use: 'mfa', mfaChallenge: true },
+    JWT_SECRET,
+    { ...MFA_TOKEN_OPTS, jwtid: crypto.randomUUID() }
+  );
 }
 
 function verifyMfaToken(token) {
-  const decoded = jwt.verify(token, JWT_SECRET);
-  if (!decoded || !decoded.mfaChallenge) throw new Error('invalid mfa token');
+  const decoded = jwt.verify(token, JWT_SECRET, MFA_VERIFY_OPTS);
+  if (!decoded || decoded.token_use !== 'mfa' || !Number.isInteger(decoded.userId)) {
+    throw new Error('invalid mfa token');
+  }
   return decoded.userId;
 }
 
@@ -240,7 +284,8 @@ async function post__api_auth_register_request_code(req, res) {
   } catch (error) {
     console.error('Registration verification request failed', error);
     if (error.statusCode) {
-      return res.status(error.statusCode).json({ error: error.message });
+      // Never echo upstream/configuration details (SMTP host, SMS errors, ...).
+      return res.status(error.statusCode).json({ error: 'Unable to send a verification code right now. Please contact an administrator.' });
     }
     res.status(500).json({ error: 'Unable to start registration verification' });
   }
@@ -260,7 +305,7 @@ async function post__api_auth_register_verify_code(req, res) {
     await client.query('DELETE FROM pending_registrations WHERE expires_at < NOW()');
 
         const pendingResult = await client.query(
-      `SELECT email, full_name, password_hash, verification_code, attempts, phone, desired_mfa_method
+      `SELECT email, full_name, password_hash, verification_code, attempts, expires_at, phone, desired_mfa_method
        FROM pending_registrations WHERE email = $1 FOR UPDATE`,
       [email]
     );
@@ -271,7 +316,17 @@ async function post__api_auth_register_verify_code(req, res) {
     }
 
     const pending = pendingResult.rows[0];
-    if (pending.verification_code !== code) {
+    // Cap guesses per pending registration. Combined with the request-code
+    // rate limiter this makes a 6-digit email code impractical to brute force.
+    if (pending.expires_at && new Date(pending.expires_at) < new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(410).json({ error: 'That code has expired. Request a new one.' });
+    }
+    if (Number(pending.attempts || 0) >= REGISTRATION_MAX_ATTEMPTS) {
+      await client.query('ROLLBACK');
+      return res.status(429).json({ error: 'Too many attempts. Request a new code.' });
+    }
+    if (!timingSafeEqualText(code, String(pending.verification_code || ''))) {
       await client.query('UPDATE pending_registrations SET attempts = attempts + 1 WHERE email = $1', [email]);
       await client.query('COMMIT');
       return res.status(400).json({ error: 'Invalid verification code' });
@@ -337,7 +392,7 @@ async function post__api_auth_register_verify_code(req, res) {
       console.error('Failed to send registration approval notification:', emailError);
     }
     const token = generateToken(user);
-    res.cookie('krewe_token', token, { path: '/', sameSite: 'lax' });
+    setSessionCookie(req, res, token);
     res.status(201).json({
       user: {
         id: user.id,
@@ -362,105 +417,13 @@ async function post__api_auth_register_verify_code(req, res) {
   }
 }
 
-// Direct registration — only used when MFA is disabled for members
-// (mfa_mode === 'off'). It skips the email-verification code step entirely so
-// the registration form can behave as a plain "Register" button. When MFA is
-// required at registration the client must use the request-code/verify-code
-// flow instead (enforced below as a safety net).
-async function post__api_auth_register(req, res) {
-  const email = normalizeEmailAddress(req.body.email);
-  const fullName = typeof req.body.full_name === 'string' ? req.body.full_name.trim() : '';
-  const password = typeof req.body.password === 'string' ? req.body.password : '';
-  const phone = typeof req.body.phone === 'string' ? req.body.phone.trim() : '';
-
-  if (!email || !fullName || !password) {
-    return res.status(400).json({ error: 'Email, full name and password are required' });
-  }
-  if (!isValidEmailAddress(email)) {
-    return res.status(400).json({ error: 'Enter a valid email address' });
-  }
-
-  if (phone) {
-    const existingPhone = await pool.query('SELECT 1 FROM user_profiles WHERE phone = $1 LIMIT 1', [phone]);
-    if (existingPhone.rowCount > 0) {
-      return res.status(409).json({ error: 'Phone number already in use' });
-    }
-  }
-
-  const mode = await getMfaMode();
-  if (registrationRequiresMfa(mode)) {
-    // MFA is required at registration, so a verification code flow is mandatory.
-    return res.status(400).json({ error: 'Registration requires verification. Please request a verification code.' });
-  }
-
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const existingUser = await client.query('SELECT id FROM users WHERE email = $1', [email]);
-    if (existingUser.rowCount > 0) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ error: 'Email already in use' });
-    }
-
-    const salt = bcrypt.genSaltSync(10);
-    const hash = bcrypt.hashSync(password, salt);
-    const insertResult = await client.query(
-      `INSERT INTO users (email, full_name, role, password_hash)
-       VALUES ($1, $2, 'disabled', $3)
-       RETURNING id, email, full_name, role, joined_at`,
-      [email, fullName, hash]
-    );
-    await client.query('COMMIT');
-    // Notify admins of new pending registration
-    try {
-      if (JOIN_REQUEST_RECIPIENTS) {
-        const recipients = JOIN_REQUEST_RECIPIENTS
-          .split(',')
-          .map(e => e.trim())
-          .filter(e => e.length > 0);
-        if (recipients.length > 0) {
-          const emailBody = `
-            New Krewe Registration Pending Approval
-
-            Email: ${email}
-            Full Name: ${fullName}
-            Phone: ${phone || 'Not provided'}
-          `;
-          await smtpTransport.sendMail({
-            from: SMTP_FROM,
-            to: recipients.join(', '),
-            subject: 'New Krewe Registration Pending Approval',
-            text: emailBody.trim()
-          });
-        }
-      }
-    } catch (emailError) {
-      console.error('Failed to send registration approval notification:', emailError);
-    }
-    const user = insertResult.rows[0];
-    const token = generateToken(user);
-    res.cookie('krewe_token', token, { path: '/', sameSite: 'lax' });
-    res.status(201).json({
-      user: {
-        id: user.id,
-        email: user.email,
-        phone: null,
-        full_name: user.full_name,
-        role: user.role,
-      },
-      token,
-      message: 'Account created. An administrator will review your application.',
-    });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('Direct registration failed', error);
-    if (error.code === '23505') {
-      return res.status(409).json({ error: 'That email is already in use' });
-    }
-    res.status(500).json({ error: 'Unable to complete registration' });
-  } finally {
-    client.release();
-  }
+// Direct registration is intentionally disabled: creating an account without
+// proving ownership of the email address allowed anyone to squat addresses and
+// left the account's MFA enrollment to an unverified party. All public sign-ups
+// now go through /api/auth/register/request-code -> /verify-code, regardless of
+// the site's MFA mode. Kept as a handler so old bookmarks get a clear message.
+async function post__api_auth_register(_req, res) {
+  return res.status(400).json({ error: 'Email verification is required. Please request a verification code.' });
 }
 
 async function post__api_auth_login(req, res) {
@@ -470,7 +433,7 @@ async function post__api_auth_login(req, res) {
   try {
     const result = await pool.query(
       `SELECT u.id, u.email, u.full_name, u.role, u.roles, u.password_hash, u.mfa_method, u.mfa_enrolled,
-              p.phone AS profile_phone
+              u.token_version, u.must_change_password, p.phone AS profile_phone
        FROM users u
        LEFT JOIN user_profiles p ON p.user_id = u.id
        WHERE u.email = $1`,
@@ -520,8 +483,14 @@ async function post__api_auth_login(req, res) {
     }
 
     const token = generateToken(user);
-    res.cookie('krewe_token', token, { path: '/', sameSite: 'lax' });
-    res.json({ user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, roles: normalizeRoleSet(Array.isArray(user.roles) && user.roles.length ? user.roles : user.role) }, token });
+    setSessionCookie(req, res, token);
+    res.json({
+      user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, roles: normalizeRoleSet(Array.isArray(user.roles) && user.roles.length ? user.roles : user.role) },
+      token,
+      // Advisory: the account was approved with a temporary password. The UI
+      // uses this to prompt for a change; it is not a hard gate (see SECURITY.md).
+      mustChangePassword: Boolean(user.must_change_password),
+    });
   } catch (error) {
     console.error('Login failed', error);
     res.status(500).json({ error: 'Unable to login' });
@@ -889,7 +858,9 @@ async function put__api_profile_details(req, res) {
 
 async function get__api_members(req, res) {
   try {
-    const result = await pool.query('SELECT id, email, full_name, role, joined_at FROM users WHERE role = $1 ORDER BY joined_at DESC', ['member']);
+    // Only the fields a member directory needs: no email addresses or account
+    // statuses are exposed by this endpoint (and it now requires auth).
+    const result = await pool.query('SELECT id, full_name, joined_at FROM users WHERE role = $1 ORDER BY joined_at DESC', ['member']);
     res.json(result.rows);
   } catch (error) {
     console.error('Failed to fetch members', error);
@@ -902,6 +873,8 @@ async function get__api_mfa_policy(req, res) {
     res.json({
       mfaMode: mode,
       registrationRequiresMfa: registrationRequiresMfa(mode),
+      // Public sign-ups always verify the email address, independently of MFA.
+      emailVerificationRequired: true,
       elevatedForcedMfa: mode !== 'off',
       availableMethods: getAvailableMfaMethods(),
     });
@@ -949,8 +922,12 @@ async function post__api_auth_mfa_send(req, res) {
     }
     let target;
     if (method === 'sms') {
-      target = (req.body.phone && String(req.body.phone).trim()) || user.phone || null;
-      if (!target) return res.status(400).json({ error: 'A phone number is required to use SMS.' });
+      // The delivery target comes from the account, never from the request.
+      // Trusting req.body.phone let anyone holding the password (or a stolen
+      // MFA challenge token) redirect the code to their own handset and
+      // silently take over the account's second factor.
+      target = user.phone || null;
+      if (!target) return res.status(400).json({ error: 'A phone number on your profile is required to use SMS.' });
     } else {
       target = user.email;
     }
@@ -1007,7 +984,7 @@ async function post__api_auth_mfa_verify(req, res) {
         verified = false;
       }
     } else {
-      verified = c.code === code;
+      verified = timingSafeEqualText(code, String(c.code || ''));
     }
     if (!verified) {
       await client.query('UPDATE mfa_challenges SET attempts = attempts + 1 WHERE user_id = $1', [userId]);
@@ -1027,10 +1004,10 @@ async function post__api_auth_mfa_verify(req, res) {
     } else {
       await client.query('UPDATE users SET mfa_method = $1, mfa_enrolled = TRUE WHERE id = $2', [c.method, userId]);
     }
-    const userRes = await client.query('SELECT id, email, full_name, role, roles FROM users WHERE id = $1', [userId]);
+    const userRes = await client.query('SELECT id, email, full_name, role, roles, token_version FROM users WHERE id = $1', [userId]);
     const user = userRes.rows[0];
     const token = generateToken(user);
-    res.cookie('krewe_token', token, { path: '/', sameSite: 'lax' });
+    setSessionCookie(req, res, token);
     res.json({
       user: { id: user.id, email: user.email, full_name: user.full_name, role: user.role, roles: normalizeRoleSet(Array.isArray(user.roles) && user.roles.length ? user.roles : user.role) },
       token,
@@ -1117,9 +1094,26 @@ async function put__api_profile_password(req, res) {
 
     const salt = bcrypt.genSaltSync(10);
     const hash = bcrypt.hashSync(newPassword, salt);
-    await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
+    // Bump the per-user token version so every previously issued session
+    // (including stolen ones) stops working. The fallback keeps password
+    // changes functional on a database that has not run the additive migration.
+    try {
+      await pool.query(
+        'UPDATE users SET password_hash = $1, must_change_password = FALSE, token_version = COALESCE(token_version, 0) + 1 WHERE id = $2',
+        [hash, userId]
+      );
+    } catch (updateErr) {
+      if (!updateErr || updateErr.code !== '42703') throw updateErr; // undefined_column
+      await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
+    }
 
-    res.json({ ok: true, passwordChanged: true });
+    // Issue a replacement token for the *current* session so changing your
+    // password does not log you out, while all other sessions are revoked.
+    const fresh = await pool.query(
+      'SELECT id, email, full_name, role, roles, token_version FROM users WHERE id = $1', [userId]);
+    const freshToken = fresh.rowCount ? generateToken(fresh.rows[0]) : null;
+    if (freshToken) setSessionCookie(req, res, freshToken);
+    res.json({ ok: true, passwordChanged: true, token: freshToken });
   } catch (error) {
     console.error('Failed to change password', error);
     res.status(500).json({ error: 'Unable to change password' });
@@ -1128,6 +1122,35 @@ async function put__api_profile_password(req, res) {
 
 function generateToken(user) {
   const roles = normalizeRoleSet(Array.isArray(user.roles) && user.roles.length ? user.roles : user.role);
-  return jwt.sign({ userId: user.id, email: user.email, role: primaryRole(roles), roles }, JWT_SECRET, { expiresIn: '7d' });
+  const version = Number.isInteger(user.token_version) ? user.token_version : 0;
+  return jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      role: primaryRole(roles),
+      roles,
+      token_use: 'access',
+      tv: version,
+    },
+    JWT_SECRET,
+    { ...ACCESS_TOKEN_OPTS, jwtid: crypto.randomUUID() }
+  );
 }
-module.exports = { generateToken, get__api_mfa_policy, get__api_members, get__api_profile, post__api_auth_login, post__api_auth_mfa_send, post__api_auth_mfa_verify, post__api_auth_register, post__api_auth_register_request_code, post__api_auth_register_verify_code, put__api_profile_details, put__api_profile_mfa, put__api_profile_password };
+
+// Server-side logout. The UI may also clear its own copy of the token; bumping
+// the token version makes a stolen/cached copy useless even if the client
+// forgets to delete it. Best-effort: a legacy DB without the column is fine.
+async function post__api_auth_logout(req, res) {
+  const userId = req.user && req.user.userId;
+  if (Number.isInteger(userId)) {
+    try {
+      await pool.query('UPDATE users SET token_version = COALESCE(token_version, 0) + 1 WHERE id = $1', [userId]);
+    } catch (err) {
+      if (!err || err.code !== '42703') console.error('Failed to revoke session', err);
+    }
+  }
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+}
+
+module.exports = { generateToken, get__api_mfa_policy, get__api_members, get__api_profile, post__api_auth_login, post__api_auth_logout, post__api_auth_mfa_send, post__api_auth_mfa_verify, post__api_auth_register, post__api_auth_register_request_code, post__api_auth_register_verify_code, put__api_profile_details, put__api_profile_mfa, put__api_profile_password };

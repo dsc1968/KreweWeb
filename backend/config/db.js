@@ -1,14 +1,30 @@
 // Database connection + environment-derived configuration constants.
 // Split out of the original server.js so the Express app (app.js) and the
 // entry point (server.js) can share a single pool and config.
+const crypto = require('crypto');
 const { Pool } = require('pg');
 require('dotenv').config();
 
+// Use TLS for any non-local database unless the operator explicitly opts out
+// (DB_SSL=false). Local unix/socket installs keep working unchanged.
+let dbHost = '';
+try { dbHost = new URL(process.env.DATABASE_URL || '').hostname || ''; } catch (_e) { /* pg reports its own URL error */ }
+const localHost = !dbHost || ['localhost', '127.0.0.1', '::1'].includes(dbHost.toLowerCase());
+const sslEnabled = process.env.DB_SSL === 'true' || (process.env.DB_SSL !== 'false' && !localHost);
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  ...(sslEnabled ? { ssl: { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' } } : {}),
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret';
+// A predictable default signing key lets anyone forge an admin JWT. Dev/test
+// runs get a random per-process key (fine — nothing needs to survive a restart);
+// production must supply a strong secret or refuse to boot.
+const JWT_SECRET = process.env.JWT_SECRET ||
+  (process.env.NODE_ENV === 'production' ? '' : crypto.randomBytes(32).toString('hex'));
+if (process.env.NODE_ENV === 'production' && !process.env.JEST_WORKER_ID &&
+    (JWT_SECRET.length < 32 || /^(change_this_secret|changeme|secret|test)$/i.test(JWT_SECRET))) {
+  throw new Error('JWT_SECRET must be a strong random value (32+ characters) in production');
+}
 const REGISTRATION_CODE_TTL_MINUTES = Number.parseInt(process.env.REGISTRATION_CODE_TTL_MINUTES || '10', 10);
 const SMTP_HOST = process.env.SMTP_HOST || '';
 const SMTP_PORT = Number.parseInt(process.env.SMTP_PORT || '587', 10);
@@ -578,6 +594,12 @@ async function ensureContentTable() {
     SELECT 'Donation to Krewe of Mystique', 'Support the Krewe of Mystique with a donation of any amount.', 0, NULL, TRUE, TRUE, 1000
     WHERE NOT EXISTS (SELECT 1 FROM shop_products WHERE is_donation = TRUE)
   `);
+
+  // Additive, idempotent migrations for session revocation and forced rotation
+  // of the temporary password emailed on approval. Both default to a benign
+  // value so existing rows and existing sessions stay valid.
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE`);
 }
 
 module.exports = {

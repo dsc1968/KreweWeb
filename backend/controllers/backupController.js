@@ -10,7 +10,7 @@ const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerif
 // Restore destinations must be the PROJECT ROOT — that is utils/backup.js `appDir`.
 const { fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
 const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
-const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile } = require('../utils/envConfig');
+const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile, isSensitiveConfigKey } = require('../utils/envConfig');
 const { appDir, BACKUP_CONFIG_KEYS, BACKUP_SCHEDULE_KEYS, backupIdSafe, collectBackupAppFiles, computeNextScheduledBackup, createBackup, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, isSafeColumnName, isSafeRclonePath, listZipEntries, makeS3Client, readBackupConfig, readBackupSchedule, reconcileBackupRecords, removeDir, resolveLocalBackupArtifacts, restoreDatabaseData, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, zipDirectory } = require('../utils/backup');
 
 async function get__api_admin_backup_location(req, res) {
@@ -19,8 +19,16 @@ async function get__api_admin_backup_location(req, res) {
     const content = fs.existsSync(envFilePath) ? fs.readFileSync(envFilePath, 'utf8') : '';
     const all = parseEnvFile(content);
     const config = {};
-    for (const key of BACKUP_CONFIG_KEYS) config[key] = all[key] ?? '';
-    res.json({ config });
+    const configuredSecrets = {};
+    for (const key of BACKUP_CONFIG_KEYS) {
+      if (isSensitiveConfigKey(key)) {
+        configuredSecrets[key] = Boolean(all[key]);
+        config[key] = '';
+      } else {
+        config[key] = all[key] ?? '';
+      }
+    }
+    res.json({ config, configuredSecrets });
   } catch (err) {
     console.error('Failed to read backup location config', err);
     res.status(500).json({ error: 'Unable to read config' });
@@ -37,7 +45,18 @@ async function put__api_admin_backup_location(req, res) {
   for (const key of BACKUP_CONFIG_KEYS) {
     if (Object.prototype.hasOwnProperty.call(updates, key)) {
       if (typeof updates[key] !== 'string') return res.status(400).json({ error: `Value for ${key} must be a string` });
-      safe[key] = updates[key].trim();
+      const value = updates[key].trim();
+      // Blank secret = keep the stored credential (the GET endpoint is now
+      // write-only for secrets, so an unchanged field arrives as '').
+      if (isSensitiveConfigKey(key) && value === '') continue;
+      if (key === 'BACKUP_S3_ENDPOINT' && value) {
+        let endpoint;
+        try { endpoint = new URL(value); } catch (_e) { endpoint = null; }
+        if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol)) {
+          return res.status(400).json({ error: 'BACKUP_S3_ENDPOINT must be a valid http or https URL' });
+        }
+      }
+      safe[key] = value;
     }
   }
   try {
@@ -60,7 +79,8 @@ async function get__api_admin_backup_rclone_check(req, res) {
     await rcloneRun(['lsd', `${cfg.rcloneRemote}:`, '--max-depth', '1']);
     res.json({ ok: true, remote: cfg.rcloneRemote });
   } catch (err) {
-    res.json({ ok: false, error: err.message.slice(0, 300) });
+    console.error('[Backup] rclone connection check failed', err);
+    res.json({ ok: false, error: 'Unable to reach the configured rclone remote. Check the server log for details.' });
   }
 }
 
@@ -90,7 +110,8 @@ async function get__api_admin_backups(req, res) {
     res.json({ items, total, page, perPage, totalPages: Math.max(1, Math.ceil(total / perPage)) });
   } catch (err) {
     console.error('Failed to list backups', err);
-    res.status(500).json({ error: 'Unable to list backups: ' + err.message });
+    backupError(err, 'Unable to list backups');
+    res.status(500).json({ error: 'Unable to list backups' });
   }
 }
 
@@ -106,7 +127,8 @@ async function post__api_admin_backups(req, res) {
     res.status(201).json({ ok: true, backup: manifest });
   } catch (err) {
     console.error('Failed to create backup', err);
-    res.status(500).json({ error: 'Unable to create backup: ' + err.message });
+    backupError(err, 'Unable to create backup');
+    res.status(500).json({ error: 'Unable to create backup' });
   }
 }
 
@@ -170,6 +192,41 @@ function isSafeRelativePath(rel) {
   if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) return false;
   if (normalized.split('/').includes('..')) return false;
   return true;
+}
+
+// `isSafeRelativePath` above is the generic traversal guard. Restoration has
+// an additional, stricter boundary. A backup archive may be tampered with or uploaded by someone who
+// controls the storage bucket, and writing into these paths gives full code
+// execution / credential control after the next restart. `.env` is restored
+// separately via the explicit restoreConfig checkbox, never as a plain file.
+const RESTORE_DENY_PATH = /^(?:\.env(?:\..*)?$|\.git\/|backend\/|scripts\/|node_modules\/|package(?:-lock)?\.json$|seed\.js$|\.npmrc$|.*\.(?:sql|sh|bat|ps1|js\.map)$)/i;
+function isHighRiskRestorePath(rel) {
+  if (!isSafeRelativePath(rel)) return true;
+  const normalized = path.normalize(rel).replace(/\\/g, '/').replace(/^\/+/, '');
+  return RESTORE_DENY_PATH.test(normalized) ||
+    normalized.split('/').some((seg) => seg === '.env' || seg.startsWith('.env.'));
+}
+
+// Schema dumps are executed verbatim against the database. Reject statements
+// that could create roles, install extensions, read/write server files or
+// escalate privileges before they ever reach the driver.
+const UNSAFE_SCHEMA_SQL = /\b(?:GRANT|REVOKE|COPY\s|SET\s+(?:ROLE|SESSION\s+AUTHORIZATION)|CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|TRIGGER|ROLE|USER|DATABASE|EXTENSION|SCHEMA)|DROP\s+(?:ROLE|USER|DATABASE|SCHEMA|FUNCTION)|ALTER\s+(?:ROLE|USER|SYSTEM)|pg_read_file|pg_write_file|lo_import|lo_export|dblink|pg_execute_server_program)\b/i;
+function assertSafeSchemaSql(sql) {
+  if (UNSAFE_SCHEMA_SQL.test(String(sql || ''))) {
+    const e = new Error('Backup schema contains disallowed SQL statements');
+    e.status = 400;
+    throw e;
+  }
+}
+
+// Keep intentional 4xx validation messages, but never echo a 500-level error:
+// those contain absolute filesystem paths, SQL, S3 keys or upstream SDK text.
+function backupError(err, fallback) {
+  console.error('[Backup]', fallback, err);
+  if (err && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+    return String(err.message || fallback).slice(0, 200);
+  }
+  return fallback;
 }
 
 // Download a backup's manifest + zip into a per-request temp directory.
@@ -240,13 +297,14 @@ async function get__api_admin_backups__id_files(req, res) {
         capabilities: manifest.capabilities || null,
       });
     } catch (err) {
-      res.status(500).json({ error: 'Unable to read backup contents: ' + err.message });
+      backupError(err, 'Unable to read backup contents');
+      res.status(500).json({ error: 'Unable to read backup contents' });
     } finally {
       try { removeDir(artDir); } catch { }
     }
   } catch (err) {
     const code = err.status || 500;
-    res.status(code).json({ error: err.message || 'Unable to list backup files' });
+    res.status(code).json({ error: backupError(err, 'Unable to list backup files') });
   }
 }
 
@@ -284,12 +342,17 @@ async function post__api_admin_backups__id_restore(req, res) {
       // appDir is the PROJECT ROOT (utils/backup.js). The page-editor module's
       // appDir points at frontend/; using that here wrote restored pages to
       // frontend/frontend/... and reported success without restoring anything.
-      const wantConfig = selectedFiles == null || restoreConfig;
+      // Restoring .env replaces JWT_SECRET, DB credentials and payment keys.
+      // It must be an explicit, per-request choice — never implied by a
+      // "restore everything" request from a legacy client.
+      const wantConfig = restoreConfig === true;
       let restoredCount = 0;
       const missing = [];
 
       const copyOne = (rel) => {
-        if (!isSafeRelativePath(rel)) return 'invalid';
+        // Selective restore is limited to site files. Server code, scripts,
+        // package manifests and .env are never written back from an archive.
+        if (!isSafeRelativePath(rel) || isHighRiskRestorePath(rel)) return 'invalid';
         const src = path.resolve(srcAppDir, rel);
         if (src !== srcAppDir && !src.startsWith(srcAppDir + path.sep)) return 'invalid';
         const dest = path.resolve(appDir, rel);
@@ -323,8 +386,16 @@ async function post__api_admin_backups__id_restore(req, res) {
           for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
             const s = path.join(src, entry.name);
             const d = path.join(dest, entry.name);
-            if (entry.isDirectory()) walkRestore(s, d);
-            else { fs.copyFileSync(s, d); restoredCount++; }
+            if (entry.isDirectory()) {
+              // Never restore executable trees: that is an offline task.
+              if (['.git', 'node_modules', 'backend', 'scripts'].includes(entry.name)) continue;
+              walkRestore(s, d);
+              continue;
+            }
+            const rel = path.relative(appDir, d).replace(/\\/g, '/');
+            if (isHighRiskRestorePath(rel)) { details.skippedFiles = (details.skippedFiles || 0) + 1; continue; }
+            fs.copyFileSync(s, d);
+            restoredCount++;
           }
         };
         walkRestore(srcAppDir, appDir);
@@ -356,6 +427,10 @@ async function post__api_admin_backups__id_restore(req, res) {
       const repoSchema = path.join(appDir, 'db-schema.sql');
       const schemaSql = readOptional('schema.sql') || readOptional(path.join('files', 'app', 'db-schema.sql')) ||
         (fs.existsSync(repoSchema) ? fs.readFileSync(repoSchema, 'utf8') : '');
+      // schema.sql is executed verbatim by restoreDatabaseData(). A tampered
+      // archive could otherwise create roles, install extensions or read/write
+      // server files. Only validate when the admin actually asked to apply it.
+      if (restoreSchema) assertSafeSchemaSql(schemaSql);
       let security = null;
       try {
         const secText = readOptional('security.json');
@@ -384,8 +459,7 @@ async function post__api_admin_backups__id_restore(req, res) {
     if (restored.length === 0) return res.status(400).json({ error: 'Nothing was restored' });
     res.json({ ok: true, restored, details });
   } catch (err) {
-    console.error('Failed to restore backup', err);
-    res.status(err.status || 500).json({ error: 'Restore failed: ' + err.message });
+    res.status(err.status || 500).json({ error: backupError(err, 'Restore failed') });
   } finally {
     if (artDir) { try { removeDir(artDir); } catch {} }
     try { removeDir(tmpDir); } catch {}
@@ -418,7 +492,8 @@ async function delete__api_admin_backups__id(req, res) {
     res.json({ ok: true, deleted: id });
   } catch (err) {
     console.error('Failed to delete backup', err);
-    res.status(500).json({ error: 'Unable to delete backup: ' + err.message });
+    backupError(err, 'Unable to delete backup');
+    res.status(500).json({ error: 'Unable to delete backup' });
   }
 }
 module.exports = { delete__api_admin_backups__id,isSafeRelativePath,get__api_admin_backup_location,get__api_admin_backup_rclone_check,get__api_admin_backups,get__api_admin_backup_schedule,get__api_admin_backups__id_files,post__api_admin_backups,post__api_admin_backups__id_restore,put__api_admin_backup_location,put__api_admin_backup_schedule, };

@@ -4,6 +4,13 @@ const jwt = require('jsonwebtoken');
 const { pool, JWT_SECRET } = require('../config/db');
 const { normalizeRoleSet, primaryRole } = require('../utils/validation');
 
+// Only HS256 tokens are accepted. Pinning the algorithm prevents algorithm-
+// confusion attacks. Issuer/audience are enforced when present on the payload so
+// tokens minted before this hardening (no iss/aud claims) keep working.
+const VERIFY_OPTS = { algorithms: ['HS256'] };
+const TOKEN_ISSUER = 'krewe-api';
+const TOKEN_AUDIENCE = 'krewe-web';
+
 async function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   let token = authHeader && authHeader.split(' ')[1];
@@ -18,18 +25,41 @@ async function authenticateToken(req, res, next) {
 
   let payload;
   try {
-    payload = jwt.verify(token, JWT_SECRET);
+    payload = jwt.verify(token, JWT_SECRET, VERIFY_OPTS);
   } catch (_error) {
     return res.status(401).json({ error: 'Invalid token' });
   }
 
+  // An MFA challenge / enrollment token is a limited credential: it may only
+  // be used with the MFA endpoints, never as a full-access session token.
+  // Tokens with no token_use claim are pre-hardening access tokens and remain
+  // valid until they expire (no forced re-login).
+  if (payload.token_use === 'mfa' || payload.mfaChallenge === true ||
+      payload.token_use === 'password_change' ||
+      (payload.iss && payload.iss !== TOKEN_ISSUER) ||
+      (payload.aud && payload.aud !== TOKEN_AUDIENCE) ||
+      !Number.isInteger(payload.userId)) {
+    return res.status(401).json({ error: 'Invalid token type' });
+  }
+
   try {
-    const userResult = await pool.query('SELECT id, role, roles FROM users WHERE id = $1', [payload.userId]);
+    // Keep this as the FIRST query in the middleware: the authoritative role
+    // lookup is what makes role changes take effect without re-login.
+    const userResult = await pool.query(
+      'SELECT id, role, roles, token_version FROM users WHERE id = $1', [payload.userId]);
     if (userResult.rowCount === 0) {
       return res.status(401).json({ error: 'User no longer exists' });
     }
 
     const currentUser = userResult.rows[0];
+    // Session revocation: tokens embed the user's token_version at issue time.
+    // A legacy row (column absent) / legacy token (claim absent) is treated as
+    // version 0 so existing sessions are never invalidated by this upgrade.
+    const currentVersion = Number.isInteger(currentUser.token_version) ? currentUser.token_version : 0;
+    if (payload.tv != null && payload.tv !== currentVersion) {
+      return res.status(401).json({ error: 'Session expired' });
+    }
+
     // Resolve the authoritative role set from the DB (fresh on every request so
     // role changes take effect without re-login). Fall back to the legacy
     // single `role` when `roles` has not been populated yet.

@@ -97,4 +97,19 @@ function serializeEnvFile(originalContent, updates) {
   return result.join('\n');
 }
 
-module.exports = { ENV_CONFIG_ALLOWLIST,envFilePath,parseEnvFile,serializeEnvFile, };
+// Values that must never be returned to the browser by an admin "read config"
+// endpoint. The configuration page shows them as blank password inputs and
+// only writes a new value when the admin types one (see the PUT handlers).
+const SENSITIVE_CONFIG_KEYS = new Set([
+  'SMTP_PASS',
+  'PLIVO_AUTH_TOKEN',
+  'PAYPAL_CLIENT_SECRET',
+  'STRIPE_SECRET_KEY',
+  'BACKUP_AWS_SECRET_ACCESS_KEY',
+]);
+
+function isSensitiveConfigKey(key) {
+  return SENSITIVE_CONFIG_KEYS.has(key);
+}
+
+module.exports = { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile, SENSITIVE_CONFIG_KEYS, isSensitiveConfigKey };

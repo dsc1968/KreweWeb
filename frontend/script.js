@@ -2547,7 +2547,7 @@ if (countdownElements.days) {
 
     const cards = state.albums.map((album) => {
       const cover = album.cover_image_path
-        ? `<img src="${withCacheBust(album.cover_image_path, album.updated_at)}" alt="${escapeHtml(album.title)}" />`
+        ? `<img src="${escapeHtml(withCacheBust(album.cover_image_path, album.updated_at))}" alt="${escapeHtml(album.title)}" />`
         : '<div class="album-cover-empty">No cover image</div>';
       const description = album.description ? `<p>${escapeHtml(album.description)}</p>` : '';
       const adminTools = isAdminEdit ? `

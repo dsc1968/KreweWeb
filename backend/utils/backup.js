@@ -120,7 +120,17 @@ function makeS3Client(cfg) {
   if (cfg.s3AccessKeyId && cfg.s3SecretAccessKey) {
     clientCfg.credentials = { accessKeyId: cfg.s3AccessKeyId, secretAccessKey: cfg.s3SecretAccessKey };
   }
-  if (cfg.s3Endpoint) clientCfg.endpoint = cfg.s3Endpoint;
+  if (cfg.s3Endpoint) {
+    // Only http(s) URLs are accepted. A tampered .env could otherwise point
+    // the AWS SDK at an arbitrary internal service (SSRF) or an unsupported
+    // scheme from this host.
+    let endpoint;
+    try { endpoint = new URL(String(cfg.s3Endpoint).trim()); } catch (_e) { endpoint = null; }
+    if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol)) {
+      throw new Error('BACKUP_S3_ENDPOINT must be a valid http or https URL');
+    }
+    clientCfg.endpoint = endpoint.toString();
+  }
   return new S3Client(clientCfg);
 }
 

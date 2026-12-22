@@ -10,6 +10,18 @@ const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeason
 const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile } = require('../utils/envConfig');
 const { appDir: _bAppDir, BACKUP_CONFIG_KEYS, backupIdSafe, collectBackupAppFiles, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, fileBackupsDir: _bFb, isSafeColumnName, isSafeRclonePath, listLocalBackupsFromDir, listRcloneBackupManifests, listS3BackupManifests, makeS3Client, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, readBackupConfig, removeDir, zipDirectory } = require('../utils/backup');
 
+// Image paths end up inside an HTML `src="..."` attribute on public pages.
+// Only same-origin uploaded assets (and absolute https URLs) are acceptable;
+// reject attribute-breaking characters, traversal and active URL schemes such
+// as javascript:/data:. This closes stored XSS through the album editor.
+function isValidImagePath(value) {
+  if (typeof value !== 'string') return false;
+  const raw = value.trim();
+  if (!raw || raw.length > 512) return false;
+  if (/[\s"'`<>\\\0]/.test(raw) || raw.includes('..')) return false;
+  return raw.startsWith('/assets/images/') || /^https:\/\//i.test(raw);
+}
+
 async function get__api_albums(req, res) {
   const pagePath = normalizePagePath(req.query.page);
 
@@ -73,6 +85,9 @@ async function post__api_admin_albums(req, res) {
   if (!title) {
     return res.status(400).json({ error: 'Album title is required' });
   }
+  if (coverImagePath && !isValidImagePath(coverImagePath)) {
+    return res.status(400).json({ error: 'Invalid cover image path' });
+  }
 
   try {
     const positionResult = await pool.query(
@@ -109,6 +124,9 @@ async function put__api_admin_albums__albumId___d__(req, res) {
 
   if (!title) {
     return res.status(400).json({ error: 'Album title is required' });
+  }
+  if (coverImagePath && !isValidImagePath(coverImagePath)) {
+    return res.status(400).json({ error: 'Invalid cover image path' });
   }
 
   try {
@@ -178,6 +196,9 @@ async function post__api_admin_albums__albumId___d___images(req, res) {
 
   if (!imagePath) {
     return res.status(400).json({ error: 'Image path is required' });
+  }
+  if (!isValidImagePath(imagePath)) {
+    return res.status(400).json({ error: 'Invalid image path' });
   }
 
   const client = await pool.connect();
@@ -261,7 +282,11 @@ async function put__api_admin_albums__albumId___d___images__imageId___d__(req, r
       return res.status(404).json({ error: 'Image not found' });
     }
 
-    const nextImagePath = imagePath !== null ? imagePath : current.rows[0].image_path;
+    if (imagePath !== null && imagePath !== '' && !isValidImagePath(imagePath)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Invalid image path' });
+    }
+    const nextImagePath = imagePath !== null && imagePath !== '' ? imagePath : current.rows[0].image_path;
     const nextCaption = caption !== null ? caption : current.rows[0].caption;
     const nextPosition = position || current.rows[0].position;
 

@@ -1,6 +1,6 @@
 // Email/SMTP transport + verification mail helpers (copied verbatim from server.js).
+const crypto = require('crypto');
 const nodemailer = require('nodemailer');
-const plivo = require('plivo');
 const {
   SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_REPLY_TO,
   REGISTRATION_CODE_TTL_MINUTES,
@@ -28,7 +28,24 @@ function isValidEmailAddress(email) {
 }
 
 function generateVerificationCode() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  // Cryptographically secure: Math.random() is predictable enough to make a
+  // 6-digit email/SMS OTP brute-forceable in practice.
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
+
+// Constant-time equality for secrets (OTP codes, tokens). Buffers must be the
+// same length, so hash both sides first: the comparison time then depends on
+// neither the content nor the length of the user-supplied value.
+function timingSafeEqualText(a, b) {
+  const left = crypto.createHash('sha256').update(String(a == null ? '' : a)).digest();
+  const right = crypto.createHash('sha256').update(String(b == null ? '' : b)).digest();
+  return crypto.timingSafeEqual(left, right);
+}
+
+// Development-only escape hatch for reading OTPs from the server log. Production
+// never logs a code; set ALLOW_DEV_OTP_LOG=false to disable it in development.
+function devOtpLoggingAllowed() {
+  return process.env.NODE_ENV !== 'production' && process.env.ALLOW_DEV_OTP_LOG !== 'false';
 }
 
 function maskVerificationTarget(target) {
@@ -90,8 +107,8 @@ async function dispatchVerificationCode(target, code) {
     return;
   }
 
-  if (process.env.NODE_ENV !== 'production') {
-    console.info(`[registration-verification] email code for ${target}: ${code}`);
+  if (devOtpLoggingAllowed()) {
+    console.info(`[registration-verification] email code for ${maskVerificationTarget(target)}: ${code}`);
     return;
   }
 
@@ -136,14 +153,23 @@ async function dispatchMfaCode(method, target, code) {
     if (plivoAuthId && plivoAuthToken && plivoSource) {
       try {
         const smsCode = typeof code === 'string' && code ? code : generateVerificationCode();
-        const client = new plivo.Client(plivoAuthId, plivoAuthToken);
-        const resp = await client.messages.create({
-          src: plivoSource,
-          dst: phoneNumber,
-          text: `Your Krewe Mystique login code is ${smsCode}. It expires in ${REGISTRATION_CODE_TTL_MINUTES} minutes.`,
+        // Call the small Plivo REST surface directly. The plivo SDK dragged in
+        // `axios`/`request` and a large dependency tree for one POST; native
+        // fetch is available on Node 18+ and keeps the audit surface tiny.
+        const basic = Buffer.from(`${plivoAuthId}:${plivoAuthToken}`).toString('base64');
+        const resp = await fetch(`https://api.plivo.com/v1/Account/${encodeURIComponent(plivoAuthId)}/Message/`, {
+          method: 'POST',
+          headers: { Authorization: `Basic ${basic}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            src: plivoSource,
+            dst: phoneNumber,
+            text: `Your Krewe Mystique login code is ${smsCode}. It expires in ${REGISTRATION_CODE_TTL_MINUTES} minutes.`,
+          }),
+          signal: AbortSignal.timeout(10000),
         });
-        if (!resp || resp.error) {
-          throw new Error((resp && (resp.error || resp.message)) || 'Plivo Messaging API error');
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || (data && data.error)) {
+          throw new Error((data && (data.error || data.message)) || `Messaging API HTTP ${resp.status}`);
         }
         console.log(`[mfa] Plivo SMS sent -> ${masked}`);
         return { delivered: true, method: 'sms', code: smsCode };
@@ -167,6 +193,7 @@ async function dispatchMfaCode(method, target, code) {
           method: 'POST',
           headers: { Authorization: `Basic ${basic}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ recipient: phoneNumber, app_uuid: plivoAppId, channel: 'sms', brand_name: 'Krewe Mystique' }),
+          signal: AbortSignal.timeout(10000),
         });
         const data = await resp.json().catch(() => ({}));
         const requestUuid = data && data.session_uuid;
@@ -193,12 +220,16 @@ async function dispatchMfaCode(method, target, code) {
       throw error;
     }
     const fallbackCode = typeof code === 'string' && code ? code : generateVerificationCode();
-    console.warn(`[mfa] SMS not configured; dev fallback code for ${masked}: ${fallbackCode}`);
+    if (devOtpLoggingAllowed()) {
+      console.warn(`[mfa] SMS not configured; dev fallback code for ${masked}: ${fallbackCode}`);
+    }
     return {
       delivered: false,
       method: 'sms',
-      notice: 'SMS delivery is not yet configured. The code is shown in the server log (development mode).',
-      devCode: fallbackCode,
+      notice: devOtpLoggingAllowed()
+        ? 'SMS delivery is not yet configured. The code is shown in the server log (development mode).'
+        : 'SMS delivery is not configured.',
+      devCode: devOtpLoggingAllowed() ? fallbackCode : undefined,
     };
   }
 
@@ -233,8 +264,8 @@ async function dispatchMfaCode(method, target, code) {
     return { delivered: true, method: 'email' };
   }
 
-  if (process.env.NODE_ENV !== 'production') {
-    console.info(`[mfa] email code for ${target}: ${code}`);
+  if (devOtpLoggingAllowed()) {
+    console.info(`[mfa] email code for ${maskVerificationTarget(target)}: ${code}`);
     return { delivered: false, method: 'email', devCode: code };
   }
 
@@ -253,6 +284,7 @@ async function verifyPlivoOtp(authId, authToken, appId, requestUuid, otp) {
       method: 'POST',
       headers: { Authorization: `Basic ${basic}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ otp: String(otp) }),
+      signal: AbortSignal.timeout(10000),
     });
     const data = await resp.json().catch(() => ({}));
     // A 2xx response with no error payload means Plivo accepted the OTP
@@ -287,6 +319,6 @@ module.exports = {
   maskVerificationTarget,
   sendVerificationMail,
   dispatchVerificationCode,
-  dispatchMfaCode, verifyPlivoOtp, isSmsConfigured,
+  dispatchMfaCode, verifyPlivoOtp, isSmsConfigured, timingSafeEqualText,
 };
 
