@@ -6,7 +6,7 @@ const { pool, JWT_SECRET, REGISTRATION_CODE_TTL_MINUTES, SMTP_HOST, SMTP_PORT, S
 const { ADMIN_EDIT_EXCLUDED_PAGES, HEX_COLOR_PATTERN, LENGTH_VALUE_PATTERN, BORDER_STYLE_VALUES, normalizePagePath, isAdminEditablePagePath, validateEditablePagePath, normalizeHexColor, normalizeLengthValue, normalizeBorderStyle, normalizePositionMode, normalizeCoordinate, normalizeOpacityValue, isAdmin, isShopManager } = require('../utils/validation');
 const { smtpTransport, normalizeEmailAddress, isValidEmailAddress, generateVerificationCode, maskVerificationTarget, sendVerificationMail, dispatchVerificationCode } = require('../utils/email');
 const { appDir, fileBackupsDir, imagesDir, listImagesInDirectory, resolveEditableFilePath, storage, upload } = require('../utils/files');
-const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, currentSeasonYear, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
+const { ashWednesdayDate, ashWednesdayISO, checkAndRunSeasonReset, easterDate, parseSeasonEndConfig, performSeasonReset, resolveSeasonEndDate, seasonEndISO } = require('../utils/season');
 const { ENV_CONFIG_ALLOWLIST, envFilePath, parseEnvFile, serializeEnvFile } = require('../utils/envConfig');
 const { appDir: _bAppDir, BACKUP_CONFIG_KEYS, backupIdSafe, collectBackupAppFiles, DB_TABLES_INSERT_ORDER, execFileAsync, extractZip, fileBackupsDir: _bFb, isSafeColumnName, isSafeRclonePath, listLocalBackupsFromDir, listRcloneBackupManifests, listS3BackupManifests, makeS3Client, rcloneDeleteFile, rcloneDownloadFile, rcloneListFiles, rcloneRun, rcloneUploadFile, readBackupConfig, removeDir, zipDirectory } = require('../utils/backup');
 
@@ -420,48 +420,11 @@ async function post__api_shop_donation(req, res) {
   }
 }
 
-// Fee payments (membership/guest) have nothing to ship, so an order made up
-// entirely of such lines is marked completed; anything shippable stays
-// 'processing' until an admin fulfills it.
-function orderStatusForCart(cartRows) {
-  const allFees = cartRows.length > 0 && cartRows.every((r) => r.fulfills_membership || r.fulfills_guest || r.fulfills_vendor);
-  return allFees ? 'completed' : 'processing';
-}
-
-// After a successful order, mark membership dues / guest fee as paid on the
-// profile of each membership/guest line's beneficiary (defaulting to the buyer
-// when no other member was chosen). Runs inside the order transaction.
-async function applyMembershipFulfillment(client, buyerUserId, cartRows) {  const seasonYear = currentSeasonYear();
-  const done = new Set();
-  for (const row of cartRows) {
-    if (!row.fulfills_membership && !row.fulfills_guest && !row.fulfills_vendor) continue;
-    const targetId = row.beneficiary_user_id || buyerUserId;
-    const key = `${targetId}:${row.fulfills_membership ? 'm' : ''}${row.fulfills_guest ? 'g' : ''}`;
-    if (done.has(key)) continue;
-    done.add(key);
-    await client.query(
-      'INSERT INTO user_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING',
-      [targetId]
-    );
-    if (row.fulfills_membership) {
-      await client.query(
-        'UPDATE user_profiles SET dues_paid = TRUE, dues_paid_season = $2 WHERE user_id = $1',
-        [targetId, seasonYear]
-      );
-    }
-    if (row.fulfills_guest) {
-      await client.query(
-        'UPDATE user_profiles SET guest_fee_paid = TRUE, guest_fee_paid_season = $2 WHERE user_id = $1',
-        [targetId, seasonYear]
-      );
-    }
-    if (row.fulfills_vendor) {
-      await client.query(
-        'UPDATE user_profiles SET vendor_fee_paid = TRUE, vendor_fee_paid_season = $2 WHERE user_id = $1',
-        [targetId, seasonYear]
-      );
-    }
-  }
+// Successful payments never auto-complete an order. Every paid order lands in
+// 'processing' so an admin can review it and mark dues / guest / vendor fees
+// manually (see the admin fees endpoint in usersController.js).
+function orderStatusForCart() {
+  return 'processing';
 }
 
 async function post__api_shop_checkout(req, res) {
@@ -503,9 +466,10 @@ async function post__api_shop_checkout(req, res) {
     const buyer = userResult.rows[0];
     const pricing = computeCartPricing(cartResult.rows);
     const total = pricing.total;
-    // In payment-simulation mode, choosing "Accept" is a successful payment, so
-    // the order is recorded as paid (and completed for fee-only carts). Without
-    // simulation this endpoint is the no-provider fallback and stays unpaid.
+    // In payment-simulation mode, choosing "Accept" is a successful payment,
+    // so the order is recorded as paid and placed in 'processing' for manual
+    // admin review. Without simulation this endpoint is the no-provider
+    // fallback and stays unpaid.
     const env = parseEnvFile(fs.existsSync(envFilePath) ? fs.readFileSync(envFilePath, 'utf8') : '');
     const simulatePaid = env.PAYMENT_SIMULATE === 'true';
     const isZelle = payment_method === 'zelle';
@@ -515,7 +479,7 @@ async function post__api_shop_checkout(req, res) {
     // Zelle is a manual, out-of-band payment: the order is created in a pending
     // state and only marked paid once an admin verifies the transfer.
     const paymentStatus = isZelle ? 'pending' : (simulatePaid ? 'succeeded' : 'unpaid');
-    const orderStatus = simulatePaid ? orderStatusForCart(cartResult.rows) : 'pending';
+    const orderStatus = simulatePaid ? orderStatusForCart() : 'pending';
     const orderResult = await client.query(
       `INSERT INTO shop_orders (user_id, buyer_name, buyer_email, total_amount, payment_fee, notes, status, payment_status, payment_method, zelle_reference, zelle_bank_name)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
@@ -542,11 +506,8 @@ async function post__api_shop_checkout(req, res) {
         );
       }
     }
-    // Membership/guest fees are only credited when the order is actually paid.
-    // Zelle orders are fulfilled later, when an admin verifies the transfer.
-    if (simulatePaid) {
-      await applyMembershipFulfillment(client, req.user.userId, cartResult.rows);
-    }
+    // Dues / guest / vendor fees are never credited by checkout; an admin
+    // marks them paid manually through the admin fees endpoint.
     await client.query('DELETE FROM shop_cart_items WHERE user_id=$1', [req.user.userId]);
     await client.query('COMMIT');
     res.json({ ok: true, order_id: orderId, order_number: orderNumber, payment_method: isZelle ? 'zelle' : null, subtotal: total.toFixed(2), payment_fee: fee.toFixed(2), total: grandTotal.toFixed(2) });
@@ -708,9 +669,9 @@ async function put__api_admin_shop_orders__id___d___status(req, res) {
 
 // Lets a store admin update an order's payment status and/or payment method
 // (e.g. marking a Zelle order paid once the transfer is confirmed in the bank,
-// or correcting the recorded payment type). When a Zelle order transitions from
-// a non-paid state to a paid state, membership/guest/vendor fees are credited,
-// mirroring the Zelle verify flow.
+// or correcting the recorded payment type). A newly paid pending Zelle order
+// moves to 'processing'. Dues / guest / vendor fees are NOT touched here —
+// they are a separate manual admin action.
 async function put__api_admin_shop_orders__id___d___payment(req, res) {
   if (!isShopManager(req)) return res.status(403).json({ error: 'Forbidden' });
   const id = parseInt(req.params.id, 10);
@@ -725,38 +686,33 @@ async function put__api_admin_shop_orders__id___d___payment(req, res) {
   }
   try {
     const orderRes = await pool.query(
-      'SELECT id, user_id, payment_method, payment_status FROM shop_orders WHERE id=$1',
+      'SELECT id, user_id, payment_method, payment_status, status FROM shop_orders WHERE id=$1',
       [id]
     );
     if (orderRes.rowCount === 0) return res.status(404).json({ error: 'Order not found' });
     const order = orderRes.rows[0];
+
+    const newStatus = payment_status != null ? payment_status : order.payment_status;
+    const oldStatus = order.payment_status;
+    const effectiveMethod = (payment_method != null ? payment_method : order.payment_method) || '';
+    const isPaid = ['paid', 'succeeded'].includes(newStatus);
+    const wasPaid = ['paid', 'succeeded'].includes(oldStatus);
 
     const updates = ['updated_at=NOW()'];
     const params = [];
     let pi = 1;
     if (payment_status != null) { updates.push(`payment_status=$${pi++}`); params.push(payment_status); }
     if (payment_method != null) { updates.push(`payment_method=$${pi++}`); params.push(payment_method || null); }
+    // A pending Zelle order becomes 'processing' once payment is confirmed;
+    // dues / guest / vendor fees remain a separate manual admin action.
+    if (effectiveMethod === 'zelle' && isPaid && !wasPaid && order.status === 'pending') {
+      updates.push("status='processing'");
+    }
     params.push(id);
     const result = await pool.query(
       `UPDATE shop_orders SET ${updates.join(', ')} WHERE id=$${pi} RETURNING *`,
       params
     );
-
-    // Credit membership/guest/vendor fees when a Zelle order is marked paid
-    // (moving from a non-paid state). Mirrors the Zelle verify flow.
-    const newStatus = payment_status != null ? payment_status : order.payment_status;
-    const oldStatus = order.payment_status;
-    const effectiveMethod = (payment_method != null ? payment_method : order.payment_method) || '';
-    const isPaid = ['paid', 'succeeded'].includes(newStatus);
-    const wasPaid = ['paid', 'succeeded'].includes(oldStatus);
-    if (effectiveMethod === 'zelle' && isPaid && !wasPaid) {
-      const itemsRes = await pool.query(
-        `SELECT oi.beneficiary_user_id, p.fulfills_membership, p.fulfills_guest, p.fulfills_vendor
-         FROM shop_order_items oi JOIN shop_products p ON p.id = oi.product_id WHERE oi.order_id=$1`,
-        [id]
-      );
-      await applyMembershipFulfillment(pool, order.user_id, itemsRes.rows);
-    }
 
     res.json({ order: result.rows[0] });
   } catch (err) {
@@ -766,9 +722,10 @@ async function put__api_admin_shop_orders__id___d___payment(req, res) {
 }
 
 // Records a fully-paid order (PayPal/Stripe) from the user's cart inside an
-// existing transaction: creates the order and line items (coupon lines are
-// recorded as negative discount amounts), decrements tracked stock, credits
-// membership/guest fees, and clears the cart. Returns one of
+// existing transaction: creates the order (status 'processing') and line items
+// (coupon lines are recorded as negative discount amounts), decrements tracked
+// stock, and clears the cart. Dues / guest / vendor fees are NOT credited here;
+// an admin marks them paid manually. Returns one of
 // { empty: true }, { soldOut: [names] }, or { orderId, total }.
 async function recordPaidCartOrder(client, userId, notes, method) {
   const cartResult = await client.query(
@@ -789,7 +746,7 @@ async function recordPaidCartOrder(client, userId, notes, method) {
   const total = pricing.total;
   const { fee } = getPaymentFee(method || '', total);
   const grandTotal = Math.round((total + fee) * 100) / 100;
-  const orderStatus = orderStatusForCart(cartResult.rows);
+  const orderStatus = orderStatusForCart();
   const orderResult = await client.query(
     `INSERT INTO shop_orders (user_id, buyer_name, buyer_email, total_amount, payment_fee, payment_method, notes, status, payment_status)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'succeeded') RETURNING id`,
@@ -810,7 +767,7 @@ async function recordPaidCartOrder(client, userId, notes, method) {
       await client.query('UPDATE shop_products SET stock_qty = GREATEST(0, stock_qty - $1) WHERE id=$2', [item.quantity, item.product_id]);
     }
   }
-  await applyMembershipFulfillment(client, userId, cartResult.rows);
+  // No automatic fee crediting — dues are a manual admin action.
   await client.query('DELETE FROM shop_cart_items WHERE user_id=$1', [userId]);
   return { orderId, total: grandTotal, fee };
 }
@@ -1007,15 +964,15 @@ async function get__api_shop_zelle_config(req, res) {
   res.json({ ...cfg, enabled, feePct: 0, feeFixed: 0, configured: enabled && !!(cfg.email || cfg.phone) });
 }
 
-// Admin verifies a pending Zelle payment: marks the order paid and credits any
-// membership/guest/vendor fees that the order fulfills.
+// Admin verifies a pending Zelle payment: marks the order paid and moves it to
+// 'processing'. Dues / guest / vendor fees are NOT credited automatically.
 async function put__api_admin_shop_orders__id___d___zelle_verify(req, res) {
   if (!isShopManager(req)) return res.status(403).json({ error: 'Forbidden' });
   const id = parseInt(req.params.id, 10);
   const { zelle_reference, zelle_bank_name } = req.body || {};
   try {
     const orderRes = await pool.query(
-      'SELECT id, user_id, payment_method, payment_status FROM shop_orders WHERE id=$1',
+      'SELECT id, user_id, payment_method, payment_status, status FROM shop_orders WHERE id=$1',
       [id]
     );
     if (orderRes.rowCount === 0) return res.status(404).json({ error: 'Order not found' });
@@ -1024,21 +981,15 @@ async function put__api_admin_shop_orders__id___d___zelle_verify(req, res) {
       return res.status(400).json({ error: 'This order was not paid with Zelle' });
     }
     const updates = ['payment_status=\'paid\'', 'updated_at=NOW()'];
+    // A pending Zelle order moves to 'processing' once payment is confirmed.
+    if (order.status === 'pending') updates.push("status='processing'");
     const params = [];
     let pi = 1;
     if (zelle_reference != null) { updates.push(`zelle_reference=$${pi++}`); params.push(String(zelle_reference).trim()); }
     if (zelle_bank_name != null) { updates.push(`zelle_bank_name=$${pi++}`); params.push(String(zelle_bank_name).trim()); }
     params.push(id);
     const result = await pool.query(`UPDATE shop_orders SET ${updates.join(', ')} WHERE id=$${pi} RETURNING *`, params);
-    // Credit fees only when moving from a non-paid state.
-    if (order.payment_status !== 'paid') {
-      const itemsRes = await pool.query(
-        `SELECT oi.beneficiary_user_id, p.fulfills_membership, p.fulfills_guest, p.fulfills_vendor
-         FROM shop_order_items oi JOIN shop_products p ON p.id = oi.product_id WHERE oi.order_id=$1`,
-        [id]
-      );
-      await applyMembershipFulfillment(pool, order.user_id, itemsRes.rows);
-    }
+    // Fees are not credited automatically; an admin marks them paid manually.
     res.json({ order: result.rows[0] });
   } catch (err) {
     console.error('Failed to verify Zelle payment', err);
